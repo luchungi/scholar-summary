@@ -310,6 +310,7 @@ def get_paper_export_status(paper_id: int, session: Session = Depends(get_sessio
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
+    openreview_client.reset_login_failure()
     metadata = resolve_paper_metadata(paper.url, paper.title, paper.report_path)
     filename_base = get_academic_filename_base(metadata)
     pdf_url = resolve_pdf_url(paper.url, paper.title)
@@ -334,6 +335,7 @@ def download_paper_citation(paper_id: int, session: Session = Depends(get_sessio
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
+    openreview_client.reset_login_failure()
     metadata = resolve_paper_metadata(paper.url, paper.title, paper.report_path)
     filename_base = get_academic_filename_base(metadata)
     enw_content = generate_enw_content(metadata)
@@ -481,12 +483,12 @@ def export_preflight(req: ExportPreflightRequest, session: Session = Depends(get
         else:
             missing_count += 1
 
-        meta = resolve_paper_metadata(p.url, p.title, p.report_path)
+        # Preflight only needs PDF availability; skip resolve_paper_metadata here so
+        # batch exports do not hit arXiv/Crossref/OpenReview twice back-to-back.
         items.append({
             "id": p.id,
             "title": p.title,
             "has_pdf": has_pdf,
-            "filename_base": get_academic_filename_base(meta)
         })
 
     return {

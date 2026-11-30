@@ -253,3 +253,278 @@ def test_combined_enw_separates_records_with_a_blank_line():
     combined = cs.generate_combined_enw([ARXIV_META, dict(ARXIV_META, title="Second Paper")])
     assert combined.count("%0 Journal Article") == 2
     assert "\n\n%0" in combined
+
+
+# --- report fallback parser (all 4 markdown layouts + noise cleanup) ---
+
+def test_report_parser_handles_colon_inside_bold(tmp_path):
+    """Qwen's default format places the colon inside bold: '**Authors:** ...'."""
+    report = tmp_path / "r.md"
+    report.write_text(
+        "# Training Agent\n\n"
+        "### 1. Paper Metadata\n\n"
+        "- **Title:** Training Agent\n"
+        "- **Authors:** Yunzhe Qi, Sirui Chen, Jingrui He\n"
+        "- **Venue/Journal:** NeurIPS 2026\n"
+        "- **Year:** 2026\n",
+        encoding="utf-8",
+    )
+    meta = cs.extract_metadata_from_report(str(report))
+    assert meta["authors"] == ["Qi, Yunzhe", "Chen, Sirui", "He, Jingrui"]
+    assert meta["journal"] == "NeurIPS 2026"
+    assert meta["year"] == "2026"
+
+
+def test_report_parser_handles_markdown_table(tmp_path):
+    report = tmp_path / "r.md"
+    report.write_text(
+        "# Table Paper\n\n"
+        "### 1. Paper Metadata\n\n"
+        "| Field | Value |\n"
+        "|---|---|\n"
+        "| **Author(s)** | Deependra Singh, Jane Doe |\n"
+        "| **Venue / Journal** | Journal of Finance |\n"
+        "| **Year** | 2026, from header |\n",
+        encoding="utf-8",
+    )
+    meta = cs.extract_metadata_from_report(str(report))
+    assert meta["authors"] == ["Singh, Deependra", "Doe, Jane"]
+    assert meta["journal"] == "Journal of Finance"
+    assert meta["year"] == "2026"
+
+
+def test_report_parser_handles_multiline_bullets_and_corresponding_note(tmp_path):
+    report = tmp_path / "r.md"
+    report.write_text(
+        "# Multiline Paper\n\n"
+        "### 1. Paper Metadata\n\n"
+        "- **Authors:**  \n"
+        "  - Fan Zhang  \n"
+        "  - Shiming Fan  \n"
+        "  - Hua Wang, corresponding author  \n"
+        "- **Affiliation(s):**  \n"
+        "  - Some University\n"
+        "- **Year:** 2026\n",
+        encoding="utf-8",
+    )
+    meta = cs.extract_metadata_from_report(str(report))
+    assert meta["authors"] == ["Zhang, Fan", "Fan, Shiming", "Wang, Hua"]
+    assert meta["year"] == "2026"
+
+
+def test_report_parser_handles_next_line_comma_list(tmp_path):
+    report = tmp_path / "r.md"
+    report.write_text(
+        "# Nuwa\n\n"
+        "### 1. Paper Metadata\n\n"
+        "**Authors:**  \n"
+        "Fanda Fan, Yuxuan Yang, Xiaorui Wang\n\n"
+        "**Affiliations:**  \n"
+        "- Chinese Academy of Sciences\n",
+        encoding="utf-8",
+    )
+    meta = cs.extract_metadata_from_report(str(report))
+    assert meta["authors"] == ["Fan, Fanda", "Yang, Yuxuan", "Wang, Xiaorui"]
+
+
+def test_report_parser_strips_parenthetical_affiliations_footnotes_and_et_al(tmp_path):
+    report = tmp_path / "r.md"
+    report.write_text(
+        "# Noisy Authors\n\n"
+        "### 1. Paper Metadata\n\n"
+        "- **Authors:** Jin Ma (Department of Mathematics, University of Southern California), "
+        "Boming Yang\\*, Weiyang Ding (corresponding author), Hua Wang¹, "
+        "et al. (DeepSeek-AI and Tsinghua University)\n",
+        encoding="utf-8",
+    )
+    meta = cs.extract_metadata_from_report(str(report))
+    assert meta["authors"] == ["Ma, Jin", "Yang, Boming", "Ding, Weiyang", "Wang, Hua"]
+
+
+def test_report_parser_rejects_unknown_and_web_marked_fields_across_layouts(tmp_path):
+    report = tmp_path / "r.md"
+    report.write_text(
+        "# Web Marked\n\n"
+        "### 1. Paper Metadata\n\n"
+        "- **Authors:**\n"
+        "  - Alice Smith\n"
+        "  - Bob Jones [W1]\n"
+        "- **Venue:** Unknown — not stated in text\n"
+        "- **Year:** 2025 [W2]\n",
+        encoding="utf-8",
+    )
+    meta = cs.extract_metadata_from_report(str(report))
+    assert "authors" not in meta
+    assert "journal" not in meta
+    assert "year" not in meta
+
+
+# --- missing-author & corporate-author policy ---
+
+def test_missing_authors_omits_percent_a_and_uses_paper_filename(tmp_path, monkeypatch):
+    """Unresolvable authors stay empty rather than fabricating 'Unknown Author'."""
+    report = tmp_path / "r.md"
+    report.write_text("# Mystery Paper\n\n### 1. Paper Metadata\n\n- **Authors:** Unknown\n- **Year:** 2026\n")
+    monkeypatch.setattr(cs, "query_html_citation_tags", lambda url: {})
+
+    meta = cs.resolve_paper_metadata("https://example.org/mystery", "Mystery Paper", str(report))
+    assert meta["authors"] == []
+    assert cs.get_academic_filename_base(meta) == "Paper_2026_Mystery_Paper"
+    enw = cs.generate_enw_content(meta)
+    assert "%A" not in enw
+    assert "Unknown Author" not in enw
+
+
+def test_crossref_corporate_author_uses_trailing_comma(monkeypatch):
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "message": {
+                    "title": ["Higgs Measurement"],
+                    "author": [
+                        {"family": "Wiese", "given": "Magnus"},
+                        {"name": "The ATLAS Collaboration"},
+                    ],
+                    "container-title": ["Nature"],
+                    "published": {"date-parts": [[2026]]},
+                    "type": "journal-article",
+                }
+            }
+
+    monkeypatch.setattr(cs.requests, "get", lambda *a, **kw: FakeResp())
+    meta = cs.query_crossref_full("10.1038/example")
+    assert meta["authors"] == ["Wiese, Magnus", "The ATLAS Collaboration,"]
+
+
+# --- HTML meta-tag scraper & DOI chaining ---
+
+def test_html_scraper_does_not_duplicate_citation_and_dc_authors(monkeypatch):
+    html = (
+        '<html><head>'
+        '<meta name="citation_author" content="Alice Smith">'
+        '<meta name="citation_author" content="Bob Jones">'
+        '<meta name="dc.creator" content="Alice Smith">'
+        '<meta name="dc.creator" content="Bob Jones">'
+        '<meta name="citation_journal_title" content="Scientific Reports">'
+        '<meta name="citation_doi" content="10.1038/s41598-026-00001-0">'
+        '</head></html>'
+    )
+
+    class FakeResp:
+        status_code = 200
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+        text = html
+
+    monkeypatch.setattr(cs.requests, "get", lambda *a, **kw: FakeResp())
+    meta = cs.query_html_citation_tags("https://www.nature.com/articles/s41598-026-00001-0")
+    assert meta["authors"] == ["Smith, Alice", "Jones, Bob"]
+    assert meta["doi"] == "10.1038/s41598-026-00001-0"
+
+
+def test_html_scraper_skips_binary_pdf_response(monkeypatch):
+    class FakePdfResp:
+        status_code = 200
+        headers = {"Content-Type": "application/pdf"}
+        text = "%PDF-1.7 binary..."
+
+    monkeypatch.setattr(cs.requests, "get", lambda *a, **kw: FakePdfResp())
+    assert cs.query_html_citation_tags("https://example.org/paper.pdf") == {}
+
+
+def test_resolve_chains_html_discovered_doi_to_crossref(monkeypatch):
+    monkeypatch.setattr(cs, "query_html_citation_tags", lambda url: {
+        "authors": ["Smith, Alice"],
+        "doi": "10.1038/s41598-026-00001-0",
+    })
+    crossref_calls = []
+
+    def fake_crossref(doi):
+        crossref_calls.append(doi)
+        return {
+            "title": "Structured Nature Paper",
+            "authors": ["Smith, Alice", "Jones, Bob"],
+            "journal": "Scientific Reports",
+            "year": "2026",
+            "volume": "16",
+            "pages": "1-12",
+            "doi": doi,
+            "ref_type": "Journal Article",
+            "source": "crossref",
+        }
+
+    monkeypatch.setattr(cs, "query_crossref_full", fake_crossref)
+    meta = cs.resolve_paper_metadata("https://www.nature.com/articles/s41598-026-00001-0", "Nature Paper")
+    assert crossref_calls == ["10.1038/s41598-026-00001-0"]
+    assert meta["authors"] == ["Smith, Alice", "Jones, Bob"]
+    assert meta["journal"] == "Scientific Reports"
+    assert meta["volume"] == "16"
+
+
+# --- arXiv retry & OpenReview waterfall ---
+
+def test_arxiv_retries_once_on_429(monkeypatch):
+    atom_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<feed xmlns="http://www.w3.org/2005/Atom">'
+        b'<entry>'
+        b'<id>http://arxiv.org/abs/2611.00001v1</id>'
+        b'<title>Retry Paper</title>'
+        b'<summary>Summary</summary>'
+        b'<published>2026-11-01T00:00:00Z</published>'
+        b'<author><name>Jane Doe</name></author>'
+        b'</entry></feed>'
+    )
+    responses = [
+        type("R", (), {"status_code": 429, "content": b""})(),
+        type("R", (), {"status_code": 200, "content": atom_xml})(),
+    ]
+    monkeypatch.setattr(cs, "ARXIV_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(cs.requests, "get", lambda *a, **kw: responses.pop(0))
+
+    meta = cs.query_arxiv_full("2611.00001")
+    assert meta is not None
+    assert meta["authors"] == ["Doe, Jane"]
+    assert meta["year"] == "2026"
+
+
+def test_resolve_uses_openreview_api_and_falls_back_when_anonymous(tmp_path, monkeypatch):
+    report = tmp_path / "r.md"
+    report.write_text(
+        "# OpenReview Paper\n\n"
+        "### 1. Paper Metadata\n\n"
+        "- **Authors:** Report Author\n"
+        "- **Venue:** NeurIPS 2026\n"
+        "- **Year:** 2026\n",
+        encoding="utf-8",
+    )
+
+    # Case 1: OpenReview API returns structured authors + venue + year -> wins over report
+    monkeypatch.setattr(cs.openreview_client, "can_fetch", lambda url: True)
+    monkeypatch.setattr(cs.openreview_client, "fetch_metadata", lambda url: {
+        "title": "API Title",
+        "authors": ["Yunzhe Qi", "Jingrui He"],
+        "journal": "NeurIPS 2026",
+        "year": "2026",
+        "url": "https://openreview.net/forum?id=AgveNA7n1G",
+        "source": "openreview",
+    })
+    meta = cs.resolve_paper_metadata("https://openreview.net/pdf?id=AgveNA7n1G", "Old", str(report))
+    assert meta["authors"] == ["Qi, Yunzhe", "He, Jingrui"]
+    assert meta["journal"] == "NeurIPS 2026"
+    assert meta["ref_type"] == "Conference Paper"
+
+    # Case 2: OpenReview API returns empty authors (anonymous submission) -> falls through to report
+    monkeypatch.setattr(cs.openreview_client, "fetch_metadata", lambda url: {
+        "title": "API Title",
+        "authors": [],
+        "journal": "NeurIPS 2026",
+        "year": "2026",
+        "url": "https://openreview.net/forum?id=AgveNA7n1G",
+        "source": "openreview",
+    })
+    meta_anon = cs.resolve_paper_metadata("https://openreview.net/pdf?id=AgveNA7n1G", "Old", str(report))
+    assert meta_anon["authors"] == ["Author, Report"]
+    assert meta_anon["journal"] == "NeurIPS 2026"
+

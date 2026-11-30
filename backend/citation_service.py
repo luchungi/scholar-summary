@@ -1,5 +1,6 @@
 import json
 import re
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -9,6 +10,10 @@ from bs4 import BeautifulSoup
 
 import academic_api
 import config
+import openreview_client
+
+# Delay before a single retry when arXiv rate-limits or transiently rejects a batch export.
+ARXIV_RETRY_DELAY_SECONDS = 3.0
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
@@ -132,6 +137,56 @@ def build_preprint_journal(url: str, arxiv_id: Optional[str] = None,
 
     return {"journal": journal, "ref_type": entry.get("ref_type")}
 
+# Footnote / correspondence markers that frequently cling to author names in paper text
+# (e.g. "Boming Yang\*", "Hua Wang¹", "Alice Smith†").
+_AUTHOR_FOOTNOTE_RE = re.compile(r"(?:\\\*|[*†‡§¶¹²³⁴⁵⁶⁷⁸⁹⁰]+)")
+
+# Trailing or standalone role notes attached to author names in LLM-extracted lists.
+_CORRESPONDING_NOTE_RE = re.compile(r"(?:,\s*|\s+)corresponding\s+author\b.*$", re.IGNORECASE)
+
+# Placeholder values that must never be exported as real authors or venues.
+_PLACEHOLDER_AUTHOR_RE = re.compile(
+    r"^(?:unknown(?:\s+authors?)?|anonymous(?:\s+authors?)?|n/a|none|et\s+al\.?|"
+    r"and\s+others|others|not\s+(?:stated|specified|available)|corresponding\s+author)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_parentheticals(text: str) -> str:
+    """
+    Removes parenthetical annotations such as affiliations or roles from a raw author
+    string before splitting on commas, so '(Dept. of Math, USC)' or '(corresponding author)'
+    cannot turn into bogus author entries.
+    """
+    cleaned = text
+    # Iteratively strip innermost balanced (...) groups to handle nested parentheses.
+    while True:
+        updated = re.sub(r"\([^()]*\)", "", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    # Also drop a trailing unclosed parenthesis if a line was truncated mid-affiliation.
+    cleaned = re.sub(r"\([^()]*$", "", cleaned)
+    return cleaned
+
+
+def _clean_author_token(raw: str) -> str:
+    """
+    Strips markdown emphasis, footnote symbols, and trailing 'corresponding author' notes
+    from a single author string. Returns '' for placeholder/non-author tokens.
+    """
+    cleaned = raw.replace("`", "")
+    cleaned = _AUTHOR_FOOTNOTE_RE.sub("", cleaned)
+    cleaned = _CORRESPONDING_NOTE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n,.;:-")
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    if _PLACEHOLDER_AUTHOR_RE.match(cleaned) or lower.startswith(("unknown", "anonymous")):
+        return ""
+    return cleaned
+
+
 def format_author_name(name: str) -> str:
     """
     Normalizes an author name into 'Lastname, Firstname' format for EndNote.
@@ -142,7 +197,10 @@ def format_author_name(name: str) -> str:
       'K. Jarrod Millman' -> 'Millman, K. Jarrod'
       'Stéfan J. van der Walt' -> 'van der Walt, Stéfan J.'
     """
-    name = name.strip()
+    # Strip stray footnote markers (e.g. 'Boming Yang\*' -> 'Boming Yang') while
+    # preserving any intentional trailing comma used for corporate authors.
+    name = _AUTHOR_FOOTNOTE_RE.sub("", name or "")
+    name = re.sub(r"\s+", " ", name).strip()
     if not name:
         return ""
     if "," in name:
@@ -213,6 +271,115 @@ def get_academic_filename_base(metadata: Dict[str, Any]) -> str:
 
 WEB_MARKER_RE = re.compile(r'\[W\d{1,2}\]')
 
+# Matches the start of any metadata label line (used to detect where a multiline field ends).
+_ANY_LABEL_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?\*\*[^*\n]{1,40}\*\*\s*:|^\s*(?:[-*•]\s+)?\*\*[^*\n]{1,40}:\*\*",
+    re.IGNORECASE,
+)
+
+
+def _extract_metadata_section(content: str) -> str:
+    """
+    Returns the '### 1. Paper Metadata' block if present, otherwise the full report text.
+    Scoping to section 1 avoids false matches on bolded words later in the review body.
+    """
+    m = re.search(
+        r"^#{2,3}\s*1\.\s*Paper\s+Metadata\b[^\n]*\n([\s\S]*?)(?=^#{2,3}\s|\n---\s*$|\Z)",
+        content,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    return m.group(1) if m else content
+
+
+def _extract_report_field_lines(section: str, label_pattern: str) -> Optional[List[str]]:
+    """
+    Extracts the raw value line(s) for a metadata field from a report's Paper Metadata
+    section across all four markdown layouts produced by local LLMs:
+      1. Inline bold (colon outside or inside): '- **Authors**: ...' or '- **Authors:** ...'
+      2. Markdown table row: '| **Authors** | ... |' or '| Author(s) | ... |'
+      3. Multiline nested bullets under a label: '- **Authors:**\\n  - Name 1\\n  - Name 2'
+      4. Label on one line with values on the next line: '**Authors:**\\nName 1, Name 2'
+
+    Returns a list of raw value strings (one per line/item), or None if the field is absent.
+    """
+    table_re = re.compile(
+        rf"^\s*\|\s*(?:\*\*)?\s*(?:{label_pattern})\s*:?\s*(?:\*\*)?\s*:?\s*\|\s*([^|\n]+?)\s*\|?\s*$",
+        re.IGNORECASE,
+    )
+    # Accepts '**Label:** value', '**Label**: value', and plain 'Label: value', with optional bullet.
+    label_re = re.compile(
+        rf"^\s*(?:[-*•]\s+)?(?:\*\*\s*(?:{label_pattern})\s*(?::\s*\*\*|\*\*\s*:)|(?:{label_pattern})\s*:)\s*(.*)$",
+        re.IGNORECASE,
+    )
+
+    lines = section.splitlines()
+    for idx, line in enumerate(lines):
+        # Layout 2: Markdown table row
+        tm = table_re.match(line)
+        if tm:
+            val = tm.group(1).strip()
+            return [val] if val else None
+
+        # Layouts 1, 3, 4: Bullet or plain label line
+        lm = label_re.match(line)
+        if not lm:
+            continue
+
+        inline_val = lm.group(1).strip()
+        if inline_val:
+            return [inline_val]
+
+        # Layouts 3 & 4: Value continues on subsequent indented/bulleted or next lines
+        collected: List[str] = []
+        for next_line in lines[idx + 1:]:
+            stripped = next_line.strip()
+            if not stripped:
+                # Allow a single blank line before the list starts, but stop once items exist.
+                if collected:
+                    break
+                continue
+            if stripped.startswith("#") or stripped == "---" or _ANY_LABEL_LINE_RE.match(next_line):
+                break
+            item = re.sub(r"^\s*[-*•]\s+", "", next_line).strip()
+            if item:
+                collected.append(item)
+        return collected if collected else None
+
+    return None
+
+
+def _parse_report_authors(raw_lines: List[str]) -> List[str]:
+    """
+    Converts raw author line(s) extracted from a markdown report into normalized
+    'Lastname, Firstname' strings, stripping affiliations, footnote markers, and
+    correspondence notes while enforcing decision 0022's [W1] exclusion.
+    """
+    # Decision 0022: never export metadata sourced from web search ([W1] etc.).
+    if any(WEB_MARKER_RE.search(line) for line in raw_lines):
+        return []
+
+    authors: List[str] = []
+    seen = set()
+    for line in raw_lines:
+        # Remove parentheticals like '(Dept. of Math, USC)' or '(corresponding author)'
+        # BEFORE splitting on commas so internal commas never create fake authors.
+        cleaned_line = _strip_parentheticals(line)
+        # Also remove ', corresponding author' before splitting on commas so a bullet like
+        # '- Hua Wang, corresponding author' stays a single author token.
+        cleaned_line = _CORRESPONDING_NOTE_RE.sub("", cleaned_line)
+
+        parts = re.split(r"[,;]|\band\b|&", cleaned_line)
+        for part in parts:
+            token = _clean_author_token(part)
+            if not token:
+                continue
+            formatted = format_author_name(token)
+            key = formatted.lower()
+            if formatted and key not in seen:
+                seen.add(key)
+                authors.append(formatted)
+    return authors
+
 
 def extract_metadata_from_report(report_path: str) -> Dict[str, Any]:
     """
@@ -236,34 +403,29 @@ def extract_metadata_from_report(report_path: str) -> Dict[str, Any]:
         if url_m:
             data["url"] = url_m.group(1).strip()
 
+        meta_section = _extract_metadata_section(content)
+
         # 3. Authors
-        authors_m = re.search(r'\*\*\s*Authors?\s*\*\*\s*:\s*([^\n]+)', content, re.IGNORECASE)
-        # A [W1] marker means the value came from a web result: never export it (0022).
-        if authors_m and not WEB_MARKER_RE.search(authors_m.group(1)):
-            raw_authors = authors_m.group(1).strip()
-            # Clean possible markdown bold/italics
-            raw_authors = raw_authors.replace("*", "").replace("`", "")
-            # Split authors by ';' or ',' or ' and '
-            parts = re.split(r'[,;]|\band\b', raw_authors)
-            author_list = []
-            for p in parts:
-                cleaned = p.strip()
-                if cleaned and cleaned.lower() not in ("unknown", "n/a", "none", "et al.", "et al"):
-                    author_list.append(format_author_name(cleaned))
+        author_lines = _extract_report_field_lines(meta_section, r"Authors?|Author\(s\)")
+        if author_lines:
+            author_list = _parse_report_authors(author_lines)
             if author_list:
                 data["authors"] = author_list
 
         # 4. Venue/Journal
-        venue_m = re.search(r'\*\*\s*Venue(?:/Journal)?\s*\*\*\s*:\s*([^\n]+)', content, re.IGNORECASE)
-        if venue_m and not WEB_MARKER_RE.search(venue_m.group(1)):
-            venue = venue_m.group(1).strip().replace("*", "").replace("`", "")
-            if venue and "unknown" not in venue.lower():
+        venue_lines = _extract_report_field_lines(meta_section, r"Venue(?:\s*/\s*Journal)?|Journal")
+        if venue_lines and not any(WEB_MARKER_RE.search(line) for line in venue_lines):
+            venue = " ".join(venue_lines).strip().replace("*", "").replace("`", "")
+            venue = re.sub(r"\s+", " ", venue).strip()
+            if venue and "unknown" not in venue.lower() and not re.match(
+                r"^(?:n/a|none|not\s+(?:stated|specified|available))\b", venue, re.IGNORECASE
+            ):
                 data["journal"] = venue
 
         # 5. Year
-        year_m = re.search(r'\*\*\s*Year\s*\*\*\s*:\s*([^\n]+)', content, re.IGNORECASE)
-        if year_m and not WEB_MARKER_RE.search(year_m.group(1)):
-            ym = re.search(r'\b(19\d\d|20\d\d)\b', year_m.group(1))
+        year_lines = _extract_report_field_lines(meta_section, r"Year")
+        if year_lines and not any(WEB_MARKER_RE.search(line) for line in year_lines):
+            ym = re.search(r'\b(19\d\d|20\d\d)\b', " ".join(year_lines))
             if ym:
                 data["year"] = ym.group(1)
 
@@ -304,7 +466,11 @@ def query_crossref_full(doi: str) -> Optional[Dict[str, Any]]:
                 elif family:
                     authors.append(family)
                 elif a.get("name"):
-                    authors.append(format_author_name(a.get("name")))
+                    # Crossref uses 'name' (without family/given) for corporate or consortium
+                    # authors; a trailing comma tells EndNote to keep the name literal.
+                    org = a.get("name").strip().rstrip(",")
+                    if org:
+                        authors.append(f"{org},")
 
             container = work.get("container-title", [])
             journal = container[0] if container else None
@@ -343,10 +509,15 @@ def query_crossref_full(doi: str) -> Optional[Dict[str, Any]]:
 def query_arxiv_full(arxiv_id: str) -> Optional[Dict[str, Any]]:
     """
     Queries arXiv Atom API and extracts full metadata including all authors and published year.
+    Retries once on HTTP 429/503 (transient rate limiting during batch exports).
     """
     url = f"http://export.arxiv.org/api/query?id_list={arxiv_id}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=10)
+        if resp.status_code in (429, 503):
+            if ARXIV_RETRY_DELAY_SECONDS > 0:
+                time.sleep(ARXIV_RETRY_DELAY_SECONDS)
+            resp = requests.get(url, headers=HEADERS, timeout=10)
         if resp.status_code == 200:
             root = ET.fromstring(resp.content)
             ns = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -444,6 +615,12 @@ def query_html_citation_tags(url: str, timeout: int = 8) -> Dict[str, Any]:
     try:
         resp = requests.get(url, headers=HEADERS, timeout=timeout)
         if resp.status_code == 200:
+            # Skip non-HTML responses (e.g. direct PDF links) rather than feeding binary
+            # bytes into BeautifulSoup.
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if content_type and not any(t in content_type for t in ("html", "xml", "text/plain")):
+                return meta
+
             soup = BeautifulSoup(resp.text, "html.parser")
             
             # Title
@@ -451,9 +628,23 @@ def query_html_citation_tags(url: str, timeout: int = 8) -> Dict[str, Any]:
             if title_tag and title_tag.get("content"):
                 meta["title"] = title_tag["content"].strip()
                 
-            # Authors
-            author_tags = soup.find_all("meta", attrs={"name": re.compile(r"^(?:citation_|dc\.)(?:author|creator)$", re.I)})
-            authors = [format_author_name(t["content"]) for t in author_tags if t.get("content")]
+            # Authors: prefer Highwire/Google Scholar citation_author tags and fall back
+            # to Dublin Core only if absent, since many publishers emit both and combining
+            # them duplicates every author.
+            author_tags = soup.find_all("meta", attrs={"name": re.compile(r"^citation_author$", re.I)})
+            if not author_tags:
+                author_tags = soup.find_all("meta", attrs={"name": re.compile(r"^dc\.(?:creator|author)$", re.I)})
+            authors = []
+            seen_authors = set()
+            for tag in author_tags:
+                raw = (tag.get("content") or "").strip()
+                if not raw:
+                    continue
+                formatted = format_author_name(raw)
+                key = formatted.lower()
+                if formatted and key not in seen_authors:
+                    seen_authors.add(key)
+                    authors.append(formatted)
             if authors:
                 meta["authors"] = authors
 
@@ -482,14 +673,43 @@ def query_html_citation_tags(url: str, timeout: int = 8) -> Dict[str, Any]:
         print(f"[-] HTML meta tags scrape error: {e}")
     return meta
 
+
+def _merge_authoritative(metadata: Dict[str, Any], incoming: Dict[str, Any]) -> None:
+    """
+    Merges fields from an authoritative API response (arXiv, Crossref, OpenReview) into
+    metadata without overwriting populated values with None or empty author lists.
+    """
+    for k, v in incoming.items():
+        if v is None:
+            continue
+        if isinstance(v, list) and not v:
+            continue
+        metadata[k] = v
+
+
+def query_openreview_full(url: str) -> Optional[Dict[str, Any]]:
+    """
+    Fetches bibliographic metadata from OpenReview's authenticated API (decision 0023)
+    and normalizes author names into EndNote's 'Lastname, Firstname' format.
+    """
+    if not openreview_client.can_fetch(url):
+        return None
+    raw = openreview_client.fetch_metadata(url)
+    if not raw:
+        return None
+    raw["authors"] = [format_author_name(a) for a in raw.get("authors", []) if a and a.strip()]
+    return raw
+
+
 def resolve_paper_metadata(url: str, title: str, report_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Main metadata resolution engine with multi-source waterfall:
     1. arXiv API (if arXiv URL/ID)
-    2. Crossref API (if DOI in URL or page)
-    3. Local report parsing fallback
-    4. HTML citation meta tags
-    5. Clean defaults
+    2. Crossref API (if DOI in URL or arXiv response)
+    3. OpenReview API (if openreview.net URL and private login is configured)
+    4. Local report parsing fallback
+    5. HTML citation meta tags (chaining discovered DOIs back to Crossref)
+    6. Clean defaults (omits authors rather than fabricating 'Unknown Author')
     """
     metadata: Dict[str, Any] = {
         "title": title,
@@ -506,13 +726,14 @@ def resolve_paper_metadata(url: str, title: str, report_path: Optional[str] = No
     }
 
     resolved = False
+    tried_doi: Optional[str] = None
 
     # 1. Check arXiv
     arxiv_id = academic_api.extract_arxiv_id(url)
     if arxiv_id:
         arxiv_data = query_arxiv_full(arxiv_id)
         if arxiv_data:
-            metadata.update({k: v for k, v in arxiv_data.items() if v is not None})
+            _merge_authoritative(metadata, arxiv_data)
             # An unpublished preprint is fully described by arXiv. A published one only
             # has arXiv's free-text journal_ref, so it continues to Crossref for
             # structured journal/volume/issue/pages (see decision 0010).
@@ -524,33 +745,49 @@ def resolve_paper_metadata(url: str, title: str, report_path: Optional[str] = No
     if not resolved:
         doi = academic_api.extract_doi_from_url(url) or metadata.get("doi")
         if doi:
+            tried_doi = doi
             crossref_data = query_crossref_full(doi)
             if crossref_data:
-                metadata.update({k: v for k, v in crossref_data.items() if v is not None})
+                _merge_authoritative(metadata, crossref_data)
                 if metadata.get("authors") and metadata.get("year"):
                     resolved = True
 
-    # 3. Fallback: Parse local report file if exists
+    # 3. Check OpenReview authenticated API (avoids bot challenges and messy LLM prose)
+    if not resolved:
+        or_data = query_openreview_full(url)
+        if or_data:
+            _merge_authoritative(metadata, or_data)
+            # Only mark resolved when real authors and year came back; double-blind
+            # submissions without authors fall through to the local report fallback.
+            if metadata.get("authors") and metadata.get("year"):
+                resolved = True
+
+    # 4. Fallback: Parse local report file if exists
     if not resolved and report_path:
         report_meta = extract_metadata_from_report(report_path)
         for k, v in report_meta.items():
             if not metadata.get(k) and v:
                 metadata[k] = v
 
-    # 4. Fallback: HTML meta tags if authors or journal still missing
+    # 5. Fallback: HTML meta tags if authors or journal still missing
     if not resolved and (not metadata.get("authors") or not metadata.get("journal")) \
             and url.startswith("http"):
         html_meta = query_html_citation_tags(url)
         for k, v in html_meta.items():
             if not metadata.get(k) and v:
                 metadata[k] = v
+        # If HTML meta tags revealed a DOI that was absent from the URL (e.g. Nature
+        # article paths), chain to Crossref for complete structured metadata.
+        discovered_doi = html_meta.get("doi")
+        if discovered_doi and discovered_doi != tried_doi:
+            crossref_data = query_crossref_full(discovered_doi)
+            if crossref_data:
+                _merge_authoritative(metadata, crossref_data)
 
-    # Final sanity checks
+    # Final sanity checks: leave authors empty when genuinely unresolvable so .enw
+    # omits %A instead of importing 'Author, Unknown' into EndNote.
     if not metadata.get("title") or metadata.get("title") in ("Manual URL Analysis", "Untitled"):
         metadata["title"] = title
-
-    if not metadata.get("authors"):
-        metadata["authors"] = ["Unknown Author"]
 
     return finalize_reference_fields(metadata, url)
 

@@ -265,7 +265,11 @@ Paper Text:
 Generate a comprehensive, structured report in markdown and using LaTeX for equations with the following sections:
 
 ### 1. Paper Metadata
-Extract from the text if available: authors, affiliation(s), venue/journal, and year. Write "Unknown" for anything not stated in the text. Do not guess.
+Extract from the text if available using these exact bullets (write "Unknown" for anything not stated; do not guess; list author names as comma-separated full names without affiliations, footnote symbols, or "(corresponding author)" notes):
+- **Authors:** First Last, First Last
+- **Affiliations:** Institution A; Institution B
+- **Venue/Journal:** Journal or conference name
+- **Year:** YYYY
 
 ### 2. Quality Rating
 Rate the quality of the paper on a scale of 1 to 5 using this rubric, and justify the score against the rubric:

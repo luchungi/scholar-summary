@@ -7,6 +7,7 @@ logged-in account through. The login lives only in config.OPENREVIEW_CREDENTIALS
 token stays in memory. Neither is put in the environment, logs, results or error text, and
 no request follows a redirect, so they can only reach the OpenReview API hosts.
 """
+from datetime import datetime, timezone
 import os
 import re
 import stat
@@ -232,11 +233,83 @@ def _find_note(note_id):
 
 
 def _field(content, name):
-    """A note's field: V2 wraps each value as {"value": ...}, V1 does not."""
+    """A note's string field: V2 wraps each value as {"value": ...}, V1 does not."""
     value = content.get(name)
     if isinstance(value, dict):
         value = value.get("value")
     return value if isinstance(value, str) and value.strip() else None
+
+
+def _list_field(content, name):
+    """A note's list-of-strings field (e.g. authors): unwraps V2 {"value": [...]} and V1 [...]."""
+    value = content.get(name)
+    if isinstance(value, dict):
+        value = value.get("value")
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
+_ANONYMOUS_AUTHOR_RE = re.compile(r"^(?:anonymous(?:\s+authors?)?|unknown|n/a|none)$", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b(19\d\d|20\d\d)\b")
+
+
+def _extract_note_year(venue, note):
+    """
+    Determines the publication year for an OpenReview note.
+
+    Prefers a 4-digit year in the venue string (e.g. 'ICLR 2026 Poster' -> '2026', even
+    when the submission was created in late 2025), falling back to the note's pdate/cdate/
+    tcdate epoch-millisecond timestamps.
+    """
+    if venue:
+        match = _YEAR_RE.search(venue)
+        if match:
+            return match.group(1)
+    for key in ("pdate", "cdate", "tcdate"):
+        ts = note.get(key)
+        if isinstance(ts, (int, float)) and ts > 0:
+            try:
+                return str(datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).year)
+            except (OverflowError, OSError, ValueError):
+                continue
+    return None
+
+
+def fetch_metadata(url):
+    """
+    Fetches bibliographic metadata (authors, title, venue, year, abstract) for an
+    openreview.net link via the authenticated API without downloading the PDF.
+
+    Returns None when the URL is not OpenReview, no login is configured, or the API
+    call fails. Anonymous / placeholder author names (e.g. double-blind submissions)
+    are filtered out so the caller can fall back to another metadata source.
+    """
+    if not can_fetch(url):
+        return None
+    note_id = extract_forum_id(url)
+    try:
+        _, note = _find_note(note_id)
+    except OpenReviewError as e:
+        print(f"[-] OpenReview metadata error for {note_id}: {e.reason}")
+        return None
+
+    content = note.get("content") or {}
+    # Filter out anonymous / placeholder author entries from active double-blind reviews
+    raw_authors = _list_field(content, "authors")
+    authors = [a for a in raw_authors if not _ANONYMOUS_AUTHOR_RE.match(a)]
+    venue = _field(content, "venue")
+    year = _extract_note_year(venue, note)
+
+    return {
+        "title": _field(content, "title"),
+        "authors": authors,
+        "journal": venue,
+        "year": year,
+        "abstract": _field(content, "abstract"),
+        "url": f"https://openreview.net/forum?id={note_id}",
+        "source": "openreview",
+    }
 
 
 def fetch_paper(url):

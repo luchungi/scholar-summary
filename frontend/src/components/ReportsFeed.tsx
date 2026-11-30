@@ -15,7 +15,7 @@ interface PreflightPaper {
   id: number;
   title: string;
   has_pdf: boolean;
-  filename_base: string;
+  filename_base?: string;
 }
 
 interface PreflightData {

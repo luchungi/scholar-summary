@@ -471,3 +471,63 @@ def test_each_export_may_retry_a_failed_login_once(api, login_file, session):
     assert len(api.posts) == 1
     backend_main.bulk_export_reports(request, session)
     assert len(api.posts) == 2
+
+
+# --- OpenReview metadata fetch & preflight efficiency ---------------------------------
+
+def test_fetch_metadata_v2_extracts_authors_venue_and_year(api, login_file):
+    api.responses[f"{orc.API_V2}/notes"] = Response(200, {
+        "notes": [{
+            "id": NOTE,
+            "cdate": 1761955200000,  # 2025-11-01 UTC
+            "content": {
+                "title": {"value": "Training Agent to Scale Inference-Time Reasoning"},
+                "authors": {"value": ["Yunzhe Qi", "Sirui Chen"]},
+                "venue": {"value": "NeurIPS 2026 Poster"},
+                "abstract": {"value": "An abstract."},
+            },
+        }]
+    })
+    meta = orc.fetch_metadata(PUBLIC_PDF_LINK)
+    assert meta["authors"] == ["Yunzhe Qi", "Sirui Chen"]
+    assert meta["journal"] == "NeurIPS 2026 Poster"
+    assert meta["year"] == "2026"  # venue year wins over late-2025 submission timestamp
+    assert meta["url"] == f"https://openreview.net/forum?id={NOTE}"
+    assert [url for url, _ in api.gets] == [f"{orc.API_V2}/notes"]  # never downloads PDF
+
+
+def test_fetch_metadata_v1_uses_timestamp_year_and_filters_anonymous(api, login_file):
+    api.responses[f"{orc.API_V2}/notes"] = Response(200, {"notes": []})
+    api.responses[f"{orc.API_V1}/notes"] = Response(200, {
+        "notes": [{
+            "id": NOTE,
+            "pdate": 1704067200000,  # 2024-01-01 UTC
+            "content": {
+                "title": "Legacy V1 Submission",
+                "authors": ["Anonymous", "Anonymous Authors"],
+                "venue": "ICLR Workshop",
+            },
+        }]
+    })
+    meta = orc.fetch_metadata(URL)
+    assert meta["authors"] == []
+    assert meta["journal"] == "ICLR Workshop"
+    assert meta["year"] == "2024"
+
+
+def test_fetch_metadata_returns_none_without_login_or_on_error(api, login_file):
+    assert orc.fetch_metadata("https://arxiv.org/abs/2611.00001") is None
+    api.responses[f"{orc.API_V2}/notes"] = Response(403, {"name": "ForbiddenError"})
+    assert orc.fetch_metadata(URL) is None
+
+
+def test_export_preflight_skips_metadata_resolution(session, monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("export-preflight must not call resolve_paper_metadata")
+
+    monkeypatch.setattr(backend_main, "resolve_paper_metadata", fail_if_called)
+    monkeypatch.setattr(backend_main, "resolve_pdf_url", lambda url, title: PUBLIC_PDF_LINK)
+    result = backend_main.export_preflight(backend_main.ExportPreflightRequest(paper_ids=[1]), session)
+    assert result["all_have_pdf"] is True
+    assert result["ready_count"] == 1
+
