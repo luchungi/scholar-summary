@@ -32,8 +32,15 @@
       reached three because of the token budget (see 0021, 0022, T-044)
 - [ ] T-052 Retry OpenReview papers 49, 68, 72, 204, 330, 334, 446 from the Failed tab, then
       import one through the one-click EndNote export, which was only tested with stubs (user; see 0023)
+- [ ] T-054 Delete the 3 "Unknown Author" records (Rubato #451, DSR-TSF #453, IMTS-Tokenizer #456)
+      in EndNote 21 and import `~/Downloads/EndNote_Imports/Batch_Fix_20261130_201650/citations_all.enw`
+      to replace them along with Nuwa (#480) and Training Agent (#482) (user; see 0024)
 
 ## Done (most recent first)
+- [x] T-053 EndNote author resolution: OpenReview metadata tier, multi-layout report parser,
+      HTML author deduplication & DOI-to-Crossref chaining, empty `%A` omission, arXiv 429 retry,
+      preflight de-dup, and staged 5-paper fix batch; 360 tests, 273-report audit clean
+      (2026-11-30, commit be788e3, see 0024)
 - [x] T-051 Single-PDF and EndNote exports fetch OpenReview PDFs through the API; single and
       bulk export of paper 446 checked live (2026-11-24, commit ebf0559, see 0023)
 - [x] T-050 OpenReview API client, private login file, setup script and retrieval order; 343
