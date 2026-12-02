@@ -3,7 +3,9 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
-import { ArrowLeft, Send, Sparkles, AlertCircle, Bookmark, ExternalLink, Loader, Trash, Download, FileDown, BookMarked, BookOpen, FolderOpen, CheckCircle2, X } from 'lucide-react';
+import { ArrowLeft, Send, Sparkles, AlertCircle, Bookmark, ExternalLink, Loader, Trash, Download, FileDown, BookMarked, BookOpen, FolderOpen, CheckCircle2, X, AlertTriangle } from 'lucide-react';
+import { buildExportToast } from '../endnoteExport';
+import type { ExportToast, EndNoteExportResponse } from '../endnoteExport';
 import DiffViewer from './DiffViewer';
 
 interface PaperItem {
@@ -42,7 +44,7 @@ export default function ReportDetail({ reportId, onBack }: ReportDetailProps) {
   const [downloadingCitation, setDownloadingCitation] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [exportingEndNote, setExportingEndNote] = useState(false);
-  const [exportToast, setExportToast] = useState<{ message: string; batchDir: string } | null>(null);
+  const [exportToast, setExportToast] = useState<ExportToast | null>(null);
 
   const API_URL = import.meta.env.DEV ? 'http://localhost:8000' : '';
 
@@ -138,13 +140,8 @@ export default function ReportDetail({ reportId, onBack }: ReportDetailProps) {
       if (!res.ok) {
         throw new Error(await res.text());
       }
-      const data = await res.json();
-      setExportToast({
-        message: data.with_pdf_count > 0
-          ? 'Imported paper into EndNote 21 with PDF attached!'
-          : 'Imported paper citation into EndNote 21 (citation-only)',
-        batchDir: data.batch_dir
-      });
+      const data: EndNoteExportResponse = await res.json();
+      setExportToast(buildExportToast(data));
     } catch (err: any) {
       alert(`EndNote export failed: ${err.message || err}`);
     } finally {
@@ -391,12 +388,14 @@ export default function ReportDetail({ reportId, onBack }: ReportDetailProps) {
 
       {/* Export Toast Notification */}
       {exportToast && (
-        <div className="export-toast glass-panel fade-in">
+        <div className={`export-toast glass-panel fade-in${exportToast.isError ? ' export-toast-error' : ''}`}>
           <div className="toast-content">
-            <CheckCircle2 className="text-emerald-400 shrink-0" size={18} />
+            {exportToast.isError
+              ? <AlertTriangle className="text-amber-400 shrink-0" size={18} />
+              : <CheckCircle2 className="text-emerald-400 shrink-0" size={18} />}
             <div className="toast-text">
               <div className="toast-msg">{exportToast.message}</div>
-              <div className="toast-sub">EndNote 21 has opened to import this reference.</div>
+              <div className="toast-sub">{exportToast.sub}</div>
             </div>
           </div>
           <div className="toast-actions">
@@ -695,6 +694,9 @@ export default function ReportDetail({ reportId, onBack }: ReportDetailProps) {
           justify-content: space-between;
           gap: 16px;
           max-width: 480px;
+        }
+        .export-toast-error {
+          border-color: rgba(251, 191, 36, 0.45);
         }
         .toast-content {
           display: flex;

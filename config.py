@@ -107,6 +107,15 @@ URL_RULES_PATH = os.getenv("URL_RULES_PATH", "./url/rules.json")
 # journal templates used when writing .enw files (see docs/agent/decisions/0009, 0010).
 REFERENCE_RULES_PATH = os.getenv("REFERENCE_RULES_PATH", "./url/reference_rules.json")
 
+# The EndNote utilities repository whose importer the one-click export runs (decision 0025):
+# it imports through EndNote XML with a duplicate-title check, a library backup, PDF copy
+# and Label. Defaults to the sibling checkout ../EndNote; its own .venv is used.
+ENDNOTE_UTILS_DIR = os.getenv(
+    "ENDNOTE_UTILS_DIR", str(Path(__file__).resolve().parent.parent / "EndNote")
+)
+# Upper bound for one import run (EndNote may need to open the library first).
+ENDNOTE_IMPORT_TIMEOUT_SECONDS = int(os.getenv("ENDNOTE_IMPORT_TIMEOUT_SECONDS", "900"))
+
 # LLM prompt budget & sampling
 # Paper text budget: sized for ~25 dense pages (excl. references) inside a 64k context,
 # leaving ~16k tokens for the interest profile, instructions, and the generated report.

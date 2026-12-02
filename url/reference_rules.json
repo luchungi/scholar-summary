@@ -1,86 +1,41 @@
 {
-  "_provenance": "endnote_types is a snapshot of EndNote 21's default reference type list, taken from the union of the type table in '/Applications/EndNote 21/EndNote.pdf' and the internal name table in '/Applications/EndNote 21/Filters/EndNote Import.enf'. Both spellings are kept where the two sources disagree (e.g. 'Conference Proceeding' vs 'Conference Proceedings'). A %0 value outside this list is NOT rejected by EndNote; it is silently replaced with the filter's default, which is what filed arXiv preprints as 'Book'. See decisions 0009 and 0010, and DE-003.",
+  "_provenance": "endnote_types is the set of reference type names that the EndNote repo's importer (../EndNote/endnote_utils/importer.py, REF_TYPE_IDS) maps to an EndNote XML type code; the one-click export imports through that importer, which turns any other name into Generic without warning. Keep the two lists in sync. Earlier snapshots listed EndNote 21's full Refer type table; see decisions 0009, 0010, 0025 and DE-003.",
   "default_type": "Journal Article",
   "endnote_types": [
-    "Aggregated Database",
-    "Ancient Text",
-    "Artwork",
-    "Audiovisual Material",
-    "Bill",
-    "Blog",
     "Book",
     "Book Section",
-    "Case",
-    "Catalog",
-    "Chart",
-    "Chart or Table",
-    "Classical Work",
     "Computer Program",
     "Conference Paper",
-    "Conference Proceeding",
     "Conference Proceedings",
-    "Dataset",
-    "Dictionary",
-    "Discussion Forum",
     "Edited Book",
     "Electronic Article",
     "Electronic Book",
-    "Electronic Book Section",
-    "Electronic Chapter",
-    "Encyclopedia",
-    "Equation",
-    "Figure",
-    "Film or Broadcast",
     "Generic",
-    "Government Document",
-    "Grant",
-    "Hearing",
-    "Interview",
     "Journal Article",
-    "Legal Rule or Regulation",
     "Magazine Article",
     "Manuscript",
-    "Map",
-    "Multimedia Application",
-    "Music",
     "Newspaper Article",
-    "Online Database",
-    "Online Multimedia",
-    "Pamphlet",
-    "Patent",
     "Personal Communication",
-    "Podcast",
-    "Press Release",
     "Report",
-    "Serial",
-    "Social Media",
-    "Standard",
-    "Statute",
-    "Television Episode",
     "Thesis",
-    "Unpublished Work",
-    "Web Page"
+    "Unpublished Work"
   ],
   "periodical_types": [
     "Journal Article",
     "Electronic Article",
     "Magazine Article",
-    "Newspaper Article",
-    "Serial"
+    "Newspaper Article"
   ],
   "secondary_title_types": [
-    "Conference Paper",
-    "Conference Proceeding",
     "Conference Proceedings",
+    "Conference Paper",
     "Book Section",
-    "Electronic Book Section",
-    "Electronic Chapter",
     "Edited Book"
   ],
   "crossref_type_map": {
     "journal-article": "Journal Article",
     "posted-content": "Journal Article",
-    "proceedings-article": "Conference Paper",
+    "proceedings-article": "Conference Proceedings",
     "proceedings": "Conference Proceedings",
     "dissertation": "Thesis",
     "book-chapter": "Book Section",
@@ -90,15 +45,15 @@
     "reference-book": "Book",
     "report": "Report",
     "report-component": "Report",
-    "dataset": "Dataset",
-    "standard": "Standard",
+    "dataset": "Generic",
+    "standard": "Generic",
     "peer-review": "Journal Article",
     "other": "Journal Article"
   },
   "host_overrides": {
     "openreview.net": {
-      "ref_type": "Conference Paper",
-      "comment": "OpenReview forums are conference submissions; Crossref usually has no record."
+      "ref_type": "Conference Proceedings",
+      "comment": "OpenReview forums are conference submissions; Crossref usually has no record. openreview_venues below refines type and name per venue."
     },
     "proquest.com": {
       "ref_type": "Thesis",
@@ -114,7 +69,7 @@
       "ref_type": "Thesis"
     },
     "dl.acm.org": {
-      "ref_type": "Conference Paper",
+      "ref_type": "Conference Proceedings",
       "comment": "Predominantly proceedings papers; Crossref type wins when it is a journal-article."
     }
   },
@@ -149,5 +104,48 @@
       "journal_template": "SSRN preprint {doi}",
       "ref_type": "Journal Article"
     }
+  },
+  "openreview_venues": {
+    "_comment": "Applied to OpenReview papers only (decision 0025). Checked in order: an unpublished pattern makes the paper Unpublished Work with no venue; a passthrough pattern keeps the venue as written; otherwise the first matching rule gives the full name and type; an unmatched venue keeps its label with the status words removed, as default_type. All patterns are case-insensitive regular expressions.",
+    "unpublished_patterns": [
+      "^submitted to\\b",
+      "\\bwithdrawn\\b",
+      "\\brejected\\b",
+      "\\bunder review\\b"
+    ],
+    "unpublished_type": "Unpublished Work",
+    "passthrough_patterns": [
+      "\\bworkshop\\b"
+    ],
+    "status_words": [
+      "\\bposters?\\b",
+      "\\borals?\\b",
+      "\\bspotlights?\\b",
+      "\\bnotable\\b",
+      "\\btop[- ]?\\d+%"
+    ],
+    "default_type": "Conference Proceedings",
+    "venues": [
+      {
+        "match": "^(neurips|nips)\\b",
+        "name": "Advances in Neural Information Processing Systems",
+        "ref_type": "Journal Article"
+      },
+      {
+        "match": "^iclr\\b",
+        "name": "International Conference on Learning Representations",
+        "ref_type": "Conference Proceedings"
+      },
+      {
+        "match": "^icml\\b",
+        "name": "International Conference on Machine Learning",
+        "ref_type": "Conference Proceedings"
+      },
+      {
+        "match": "^(tmlr\\b|transactions on machine learning research)",
+        "name": "Transactions on Machine Learning Research",
+        "ref_type": "Journal Article"
+      }
+    ]
   }
 }

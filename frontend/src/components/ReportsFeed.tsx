@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Search, Calendar, Link as LinkIcon, BookOpen, ChevronRight, Loader, Trash, Download, X, AlertTriangle, CheckCircle2, FolderOpen } from 'lucide-react';
+import { buildExportToast } from '../endnoteExport';
+import type { ExportToast, EndNoteExportResponse } from '../endnoteExport';
 
 interface PaperReport {
   id: number;
@@ -26,10 +28,6 @@ interface PreflightData {
   papers: PreflightPaper[];
 }
 
-interface ExportToast {
-  message: string;
-  batchDir: string;
-}
 
 const getRatingClass = (rating?: number): string => {
   if (rating === undefined || rating === null) return 'rating-na';
@@ -181,12 +179,10 @@ export default function ReportsFeed({ onSelectReport }: ReportsFeedProps) {
       if (!res.ok) {
         throw new Error(await res.text());
       }
-      const data = await res.json();
-      setSelectedIds(new Set());
-      setExportToast({
-        message: `Exported ${data.total_exported} paper${data.total_exported === 1 ? '' : 's'} to EndNote 21 (${data.with_pdf_count} with PDF attached${data.citation_only_count > 0 ? `, ${data.citation_only_count} citation-only` : ''})!`,
-        batchDir: data.batch_dir
-      });
+      const data: EndNoteExportResponse = await res.json();
+      // Keep the selection when the import failed, so the export can be retried.
+      if (data.status === 'success') setSelectedIds(new Set());
+      setExportToast(buildExportToast(data));
     } catch (err: any) {
       alert(`EndNote export failed: ${err.message || err}`);
     } finally {
@@ -408,12 +404,14 @@ export default function ReportsFeed({ onSelectReport }: ReportsFeedProps) {
 
       {/* Export Toast Notification */}
       {exportToast && (
-        <div className="export-toast glass-panel fade-in">
+        <div className={`export-toast glass-panel fade-in${exportToast.isError ? ' export-toast-error' : ''}`}>
           <div className="toast-content">
-            <CheckCircle2 className="text-emerald-400 shrink-0" size={18} />
+            {exportToast.isError
+              ? <AlertTriangle className="text-amber-400 shrink-0" size={18} />
+              : <CheckCircle2 className="text-emerald-400 shrink-0" size={18} />}
             <div className="toast-text">
               <div className="toast-msg">{exportToast.message}</div>
-              <div className="toast-sub">EndNote 21 has opened to import your references.</div>
+              <div className="toast-sub">{exportToast.sub}</div>
             </div>
           </div>
           <div className="toast-actions">
@@ -1036,6 +1034,9 @@ export default function ReportsFeed({ onSelectReport }: ReportsFeedProps) {
           justify-content: space-between;
           gap: 16px;
           max-width: 480px;
+        }
+        .export-toast-error {
+          border-color: rgba(251, 191, 36, 0.45);
         }
         .toast-content {
           display: flex;

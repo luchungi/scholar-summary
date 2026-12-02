@@ -89,7 +89,9 @@ def test_crossref_posted_content_is_not_conference_proceedings():
 
 @pytest.mark.parametrize("crossref_type,expected", [
     ("journal-article", "Journal Article"),
-    ("proceedings-article", "Conference Paper"),
+    ("proceedings-article", "Conference Proceedings"),  # @inproceedings in BibTeX Export (0025)
+    ("dataset", "Generic"),
+    ("standard", "Generic"),
     ("dissertation", "Thesis"),
     ("book-chapter", "Book Section"),
     ("report", "Report"),
@@ -125,9 +127,10 @@ def test_host_lookup_returns_none_for_unknown_host():
 
 # --- preprint journal strings ---
 
-def test_arxiv_journal_string_keeps_version():
+def test_arxiv_journal_string_drops_version():
+    """Google Scholar's form, without vN (0025 supersedes 0010.1); the version stays in %U."""
     result = cs.build_preprint_journal("https://arxiv.org/abs/2605.15156v2", arxiv_id="2605.15156v2")
-    assert result["journal"] == "arXiv preprint arXiv:2605.15156v2"
+    assert result["journal"] == "arXiv preprint arXiv:2605.15156"
     assert result["ref_type"] == "Journal Article"
 
 
@@ -152,7 +155,7 @@ def test_non_preprint_host_has_no_journal_template():
 
 def test_openreview_override_applies_when_crossref_absent():
     meta = {"url": "https://openreview.net/forum?id=abc", "ref_type": "Journal Article"}
-    assert cs.finalize_reference_fields(meta, meta["url"])["ref_type"] == "Conference Paper"
+    assert cs.finalize_reference_fields(meta, meta["url"])["ref_type"] == "Conference Proceedings"
 
 
 def test_crossref_type_wins_over_host_override():
@@ -195,7 +198,7 @@ def test_finalize_does_not_overwrite_a_real_journal():
 ARXIV_META = {
     "title": "GROMM: Generative Risk-neutral Option Market Models",
     "authors": ["Wiese, Magnus", "Horvath, Blanka"],
-    "journal": "arXiv preprint arXiv:2605.15156v2",
+    "journal": "arXiv preprint arXiv:2605.15156",
     "year": "2026",
     "doi": None,
     "url": "https://arxiv.org/abs/2605.15156v2",
@@ -218,7 +221,7 @@ def test_enw_attachment_uses_only_the_file_attachment_tag():
 
 def test_enw_journal_article_uses_j_not_b():
     enw = cs.generate_enw_content(ARXIV_META)
-    assert "%J arXiv preprint arXiv:2605.15156v2" in enw
+    assert "%J arXiv preprint arXiv:2605.15156\n" in enw
     assert "%B" not in enw
 
 
@@ -241,7 +244,7 @@ def test_enw_golden_output():
         "%T GROMM: Generative Risk-neutral Option Market Models\n"
         "%A Wiese, Magnus\n"
         "%A Horvath, Blanka\n"
-        "%J arXiv preprint arXiv:2605.15156v2\n"
+        "%J arXiv preprint arXiv:2605.15156\n"
         "%D 2026\n"
         "%U https://arxiv.org/abs/2605.15156v2\n"
         "%> /tmp/Wiese_2026_GROMM.pdf\n"
@@ -512,8 +515,9 @@ def test_resolve_uses_openreview_api_and_falls_back_when_anonymous(tmp_path, mon
     })
     meta = cs.resolve_paper_metadata("https://openreview.net/pdf?id=AgveNA7n1G", "Old", str(report))
     assert meta["authors"] == ["Qi, Yunzhe", "He, Jingrui"]
-    assert meta["journal"] == "NeurIPS 2026"
-    assert meta["ref_type"] == "Conference Paper"
+    # The OpenReview label becomes Google Scholar's name and type for NeurIPS (0025).
+    assert meta["journal"] == "Advances in Neural Information Processing Systems"
+    assert meta["ref_type"] == "Journal Article"
 
     # Case 2: OpenReview API returns empty authors (anonymous submission) -> falls through to report
     monkeypatch.setattr(cs.openreview_client, "fetch_metadata", lambda url: {
@@ -526,5 +530,148 @@ def test_resolve_uses_openreview_api_and_falls_back_when_anonymous(tmp_path, mon
     })
     meta_anon = cs.resolve_paper_metadata("https://openreview.net/pdf?id=AgveNA7n1G", "Old", str(report))
     assert meta_anon["authors"] == ["Author, Report"]
-    assert meta_anon["journal"] == "NeurIPS 2026"
+    assert meta_anon["journal"] == "Advances in Neural Information Processing Systems"
 
+
+
+# --- decision 0025: alignment with the EndNote repo's importer ---------------------------
+
+# The type names the EndNote repo's importer maps to an EndNote XML code
+# (../EndNote/endnote_utils/importer.py, REF_TYPE_IDS). Any other name is imported as
+# Generic, so the exporter must never emit one.
+IMPORTER_TYPES = {
+    "Generic", "Journal Article", "Book", "Book Section", "Edited Book", "Thesis",
+    "Conference Proceedings", "Conference Paper", "Report", "Electronic Article",
+    "Electronic Book", "Manuscript", "Unpublished Work", "Newspaper Article",
+    "Magazine Article", "Computer Program", "Personal Communication",
+}
+
+
+def test_vocabulary_is_exactly_the_importer_types():
+    assert set(cs.load_reference_rules()["endnote_types"]) == IMPORTER_TYPES
+
+
+def test_openreview_venue_types_are_importer_types():
+    venues = cs.load_reference_rules()["openreview_venues"]
+    assert venues["default_type"] in IMPORTER_TYPES
+    assert venues["unpublished_type"] in IMPORTER_TYPES
+    for rule in venues["venues"]:
+        assert rule["ref_type"] in IMPORTER_TYPES, rule["match"]
+
+
+def test_no_rule_emits_conference_paper():
+    """Conference Paper has no template in BibTeX Export (it falls to @misc); Conference
+    Proceedings gives @inproceedings and is what Google Scholar writes (0025)."""
+    rules = cs.load_reference_rules()
+    assert "Conference Paper" not in rules["crossref_type_map"].values()
+    assert all(e.get("ref_type") != "Conference Paper" for e in rules["host_overrides"].values())
+
+
+def test_conference_proceedings_writes_b_not_j():
+    meta = dict(ARXIV_META, ref_type="Conference Proceedings",
+                journal="International Conference on Learning Representations")
+    enw = cs.generate_enw_content(meta)
+    assert enw.startswith("%0 Conference Proceedings\n")
+    assert "%B International Conference on Learning Representations\n" in enw
+    assert "%J" not in enw
+
+
+@pytest.mark.parametrize("venue,journal,ref_type", [
+    ("NeurIPS 2026 poster", "Advances in Neural Information Processing Systems", "Journal Article"),
+    ("NeurIPS 2025 Datasets and Benchmarks Track poster",
+     "Advances in Neural Information Processing Systems", "Journal Article"),
+    ("ICLR 2026 Oral", "International Conference on Learning Representations", "Conference Proceedings"),
+    ("ICML 2025 spotlightposter", "International Conference on Machine Learning", "Conference Proceedings"),
+    ("TMLR", "Transactions on Machine Learning Research", "Journal Article"),
+    ("Submitted to ICLR 2026", None, "Unpublished Work"),
+    ("ICLR 2026 Conference Withdrawn Submission", None, "Unpublished Work"),
+    ("ICLR 2025 Conference Desk Rejected Submission", None, "Unpublished Work"),
+    ("NeurIPS 2025 Workshop on Time Series", "NeurIPS 2025 Workshop on Time Series", "Conference Proceedings"),
+    ("CoRL 2025 Poster", "CoRL 2025", "Conference Proceedings"),
+])
+def test_openreview_venue_normalization(venue, journal, ref_type):
+    assert cs.normalize_openreview_venue(venue) == {"journal": journal, "ref_type": ref_type}
+
+
+def test_empty_openreview_venue_changes_nothing():
+    assert cs.normalize_openreview_venue(None) == {"journal": None, "ref_type": None}
+
+
+def test_unpublished_openreview_paper_has_no_venue_in_enw():
+    meta = {"url": "https://openreview.net/forum?id=abc", "title": "T", "authors": ["Doe, Jane"],
+            "journal": "Submitted to ICLR 2026", "year": "2025", "source": "openreview"}
+    enw = cs.generate_enw_content(cs.finalize_reference_fields(meta, meta["url"]))
+    assert enw.startswith("%0 Unpublished Work\n")
+    assert "%J" not in enw and "%B" not in enw
+    assert "%U https://openreview.net/forum?id=abc" in enw
+
+
+def test_venue_rules_apply_to_openreview_report_fallback_too():
+    """Without an OpenReview login the venue comes from the report; same rules apply."""
+    meta = {"url": "https://openreview.net/pdf?id=abc", "journal": "ICLR 2026 Poster"}
+    out = cs.finalize_reference_fields(meta, meta["url"])
+    assert out["journal"] == "International Conference on Learning Representations"
+    assert out["ref_type"] == "Conference Proceedings"
+
+
+def test_venue_rules_do_not_touch_non_openreview_papers():
+    meta = {"url": "https://www.nature.com/articles/x", "journal": "NeurIPS 2026 poster",
+            "ref_type": "Journal Article"}
+    assert cs.finalize_reference_fields(meta, meta["url"])["journal"] == "NeurIPS 2026 poster"
+
+
+OAI_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><GetRecord><record><metadata>
+<arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+  <id>2509.05107</id>
+  <version version="v1"><date>Fri, 05 Sep 2025 13:43:12 GMT</date></version>
+  <version version="v2"><date>Mon, 12 Jan 2026 10:00:00 GMT</date></version>
+  <title>Painting the market:
+    generative diffusion models</title>
+  <authors>Alfred Backhouse, Kang Li (Oxford, UK) and Stefan Zohren</authors>
+  <abstract>An abstract.</abstract>
+</arXivRaw></metadata></record></GetRecord></OAI-PMH>"""
+
+
+def _responses(monkeypatch, *responses):
+    """Replies to successive requests.get calls with (status, body) pairs; records URLs."""
+    queue, urls = list(responses), []
+
+    def fake_get(url, *a, **kw):
+        urls.append(url)
+        status, body = queue.pop(0)
+        return type("R", (), {"status_code": status, "content": body})()
+
+    monkeypatch.setattr(cs, "ARXIV_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(cs.requests, "get", fake_get)
+    return urls
+
+
+def test_arxiv_falls_back_to_oai_pmh_when_api_refuses(monkeypatch):
+    urls = _responses(monkeypatch, (403, b"<title>403</title>"), (200, OAI_XML))
+    meta = cs.query_arxiv_full("2509.05107")
+    assert urls[0].startswith("https://export.arxiv.org/api/query")
+    assert "oaipmh.arxiv.org" in urls[1]
+    assert meta["title"] == "Painting the market: generative diffusion models"
+    assert meta["authors"] == ["Backhouse, Alfred", "Li, Kang", "Zohren, Stefan"]
+    assert meta["year"] == "2025"  # v1 date, as Google Scholar uses
+    assert meta["journal"] == "arXiv preprint arXiv:2509.05107"
+    assert meta["url"] == "https://arxiv.org/abs/2509.05107v2"  # latest version kept in %U
+    assert meta["arxiv_endpoint"] == "oai-pmh"
+
+
+def test_arxiv_returns_none_when_both_endpoints_fail(monkeypatch):
+    _responses(monkeypatch, (403, b""), (403, b""))
+    assert cs.query_arxiv_full("2509.05107") is None
+
+
+def test_arxiv_journal_uses_url_id_when_both_endpoints_fail(monkeypatch):
+    """The bug in the 2026-12-02 export: a bare 'arXiv preprint' with no ID."""
+    monkeypatch.setattr(cs, "query_arxiv_full", lambda arxiv_id: None)
+    monkeypatch.setattr(cs, "query_html_citation_tags", lambda url: {
+        "authors": ["Koa, Kelvin J.L."], "year": "2026",
+        "url": "https://arxiv.org/abs/2611.37390v1",
+    })
+    meta = cs.resolve_paper_metadata("https://arxiv.org/abs/2611.37390", "T")
+    assert meta["journal"] == "arXiv preprint arXiv:2611.37390"
+    assert meta["ref_type"] == "Journal Article"

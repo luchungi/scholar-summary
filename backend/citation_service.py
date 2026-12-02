@@ -112,11 +112,19 @@ def map_crossref_type(crossref_type: Optional[str]) -> str:
     default_type = rules.get("default_type") or _FALLBACK_DEFAULT_TYPE
     return type_map.get((crossref_type or "").strip().lower(), default_type)
 
+_ARXIV_VERSION_RE = re.compile(r"v\d+$", re.IGNORECASE)
+
+
+def strip_arxiv_version(arxiv_id: str) -> str:
+    """'2611.30804v1' -> '2611.30804'; 'math/0601001v2' -> 'math/0601001'; unversioned IDs pass through."""
+    return _ARXIV_VERSION_RE.sub("", (arxiv_id or "").strip())
+
+
 def build_preprint_journal(url: str, arxiv_id: Optional[str] = None,
                            doi: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
     Builds the journal string for an unpublished preprint, e.g.
-    'arXiv preprint arXiv:2605.15156v2' or 'Research Square preprint 10.21203/...'.
+    'arXiv preprint arXiv:2605.15156' or 'Research Square preprint 10.21203/...'.
 
     Returns {"journal": str, "ref_type": str} for a known preprint host, else None.
     The identifier is omitted (leaving just the venue label) when neither an arXiv ID
@@ -129,7 +137,10 @@ def build_preprint_journal(url: str, arxiv_id: Optional[str] = None,
 
     label = entry.get("label") or normalize_host(url)
     template = entry.get("journal_template") or f"{label} preprint"
-    identifier = arxiv_id or doi
+    # The arXiv journal string carries the bare ID, without the vN suffix, matching
+    # Google Scholar's 'arXiv preprint arXiv:2509.05107' (decision 0025, superseding
+    # 0010.1). The reviewed revision is still recorded in %U (https://arxiv.org/abs/<id>vN).
+    identifier = strip_arxiv_version(arxiv_id) if arxiv_id else doi
     if identifier:
         journal = template.format(id=identifier, doi=identifier, label=label)
     else:
@@ -506,102 +517,209 @@ def query_crossref_full(doi: str) -> Optional[Dict[str, Any]]:
         print(f"[-] Crossref query error: {e}")
     return None
 
+# arXiv's Atom API (export.arxiv.org/api/query). Fetched over https: the http URL now only
+# answers with a redirect.
+ARXIV_API_URL = "https://export.arxiv.org/api/query?id_list={id}"
+
+# arXiv's OAI-PMH endpoint, used when the Atom API refuses the request. Since 2026-12 the
+# Atom API answers this machine with HTTP 403 while OAI-PMH still answers (decision 0025).
+# The arXivRaw format lists every version, so the versioned ID is still available.
+ARXIV_OAI_URL = (
+    "https://oaipmh.arxiv.org/oai?verb=GetRecord"
+    "&identifier=oai:arXiv.org:{id}&metadataPrefix=arXivRaw"
+)
+
+
+def _build_arxiv_metadata(arxiv_id: str, versioned_id: str, title: Optional[str],
+                          authors: List[str], year: Optional[str], doi: Optional[str],
+                          journal_ref: Optional[str], abstract: str,
+                          pdf_url: Optional[str], source_detail: str) -> Dict[str, Any]:
+    """
+    Builds the metadata dict for an arXiv paper, whichever arXiv endpoint supplied it.
+
+    journal_ref is arXiv's free-text "where this was published" field. Its presence
+    means the preprint was published: it is kept as a signal, and resolve_paper_metadata
+    then prefers Crossref for structured fields when a DOI is available (decision 0010).
+    Without it, the journal is the preprint string 'arXiv preprint arXiv:<id>'.
+    """
+    preprint = build_preprint_journal(
+        f"https://arxiv.org/abs/{versioned_id}", arxiv_id=versioned_id
+    )
+    if journal_ref:
+        journal = journal_ref
+        ref_type = None
+    elif preprint:
+        journal = preprint["journal"]
+        ref_type = preprint["ref_type"]
+    else:
+        journal = f"arXiv preprint arXiv:{strip_arxiv_version(versioned_id)}"
+        ref_type = None
+
+    pdf_url = pdf_url or f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+    if pdf_url.startswith("http://"):
+        pdf_url = "https://" + pdf_url[7:]
+
+    return {
+        "title": title,
+        "authors": authors,
+        "journal": journal,
+        "year": year,
+        "doi": doi,
+        # The versioned URL records which revision was reviewed and downloaded.
+        "url": f"https://arxiv.org/abs/{versioned_id}",
+        "pdf_url": pdf_url,
+        "abstract": abstract,
+        "ref_type": ref_type,
+        "arxiv_id": versioned_id,
+        "journal_ref": journal_ref,
+        "source": "arxiv",
+        "arxiv_endpoint": source_detail,
+    }
+
+
+def _get_with_one_retry(url: str) -> requests.Response:
+    """GET with a single retry on HTTP 429/503 (transient rate limiting during batch exports)."""
+    resp = requests.get(url, headers=HEADERS, timeout=10)
+    if resp.status_code in (429, 503):
+        if ARXIV_RETRY_DELAY_SECONDS > 0:
+            time.sleep(ARXIV_RETRY_DELAY_SECONDS)
+        resp = requests.get(url, headers=HEADERS, timeout=10)
+    return resp
+
+
+def _query_arxiv_atom(arxiv_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Queries arXiv's Atom API. Returns None when the API refuses (e.g. HTTP 403) or has no entry.
+    """
+    resp = _get_with_one_retry(ARXIV_API_URL.format(id=arxiv_id))
+    if resp.status_code != 200:
+        print(f"[-] arXiv API returned HTTP {resp.status_code} for {arxiv_id}")
+        return None
+
+    root = ET.fromstring(resp.content)
+    ns = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+    entry = root.find("atom:entry", ns)
+    if entry is None:
+        return None
+
+    title_el = entry.find("atom:title", ns)
+    summary_el = entry.find("atom:summary", ns)
+    published_el = entry.find("atom:published", ns)
+    journal_ref_el = entry.find("arxiv:journal_ref", ns)
+    doi_el = entry.find("arxiv:doi", ns)
+
+    title = " ".join(title_el.text.split()) if title_el is not None and title_el.text else None
+    abstract = " ".join(summary_el.text.split()) if summary_el is not None and summary_el.text else ""
+
+    authors = []
+    for a in entry.findall("atom:author", ns):
+        name_el = a.find("atom:name", ns)
+        if name_el is not None and name_el.text:
+            authors.append(format_author_name(name_el.text))
+
+    # <published> is the date of v1, which is the year Google Scholar also uses.
+    year = None
+    if published_el is not None and published_el.text:
+        ym = re.search(r'\b(19\d\d|20\d\d)\b', published_el.text)
+        if ym:
+            year = ym.group(1)
+
+    doi = doi_el.text.strip() if doi_el is not None and doi_el.text else None
+
+    # The Atom <id> is always versioned (http://arxiv.org/abs/2605.15156v2), while Scholar
+    # alert URLs are not, so the version is read from the response (decision 0010).
+    versioned_id = arxiv_id
+    id_el = entry.find("atom:id", ns)
+    if id_el is not None and id_el.text:
+        id_m = re.search(r'abs/(.+?)\s*$', id_el.text.strip())
+        if id_m:
+            versioned_id = id_m.group(1)
+
+    journal_ref = (
+        journal_ref_el.text.strip()
+        if journal_ref_el is not None and journal_ref_el.text
+        else None
+    )
+
+    pdf_url = None
+    for link in entry.findall("atom:link", ns):
+        if link.attrib.get("title") == "pdf" or link.attrib.get("type") == "application/pdf":
+            pdf_url = link.attrib.get("href")
+            break
+
+    return _build_arxiv_metadata(arxiv_id, versioned_id, title, authors, year, doi,
+                                 journal_ref, abstract, pdf_url, "atom")
+
+
+def _split_arxiv_raw_authors(raw: str) -> List[str]:
+    """
+    Splits arXivRaw's single author string into names.
+    'A. Smith, B. Jones and C. Lee (MIT)' -> ['A. Smith', 'B. Jones', 'C. Lee']
+    Parenthesised affiliations are removed first so their commas do not split names.
+    """
+    text = _strip_parentheticals(" ".join((raw or "").split()))
+    parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", text)
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _query_arxiv_oai(arxiv_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Queries arXiv's OAI-PMH endpoint (arXivRaw format), the fallback when the Atom API
+    refuses. Gives the same fields: title, authors, v1 date, DOI, journal_ref, abstract,
+    and the latest version number.
+    """
+    base_id = strip_arxiv_version(arxiv_id)
+    resp = _get_with_one_retry(ARXIV_OAI_URL.format(id=base_id))
+    if resp.status_code != 200:
+        print(f"[-] arXiv OAI-PMH returned HTTP {resp.status_code} for {base_id}")
+        return None
+
+    root = ET.fromstring(resp.content)
+    ns = {"oai": "http://www.openarchives.org/OAI/2.0/", "raw": "http://arxiv.org/OAI/arXivRaw/"}
+    record = root.find(".//raw:arXivRaw", ns)
+    if record is None:
+        # An <error code="idDoesNotExist"> or similar: nothing to use.
+        return None
+
+    def text_of(tag: str) -> Optional[str]:
+        el = record.find(f"raw:{tag}", ns)
+        return " ".join(el.text.split()) if el is not None and el.text else None
+
+    versions = record.findall("raw:version", ns)
+    # The last <version> is the latest revision, which is what an unversioned request
+    # downloads; the first is v1, whose date gives the year.
+    versioned_id = base_id
+    if versions and versions[-1].attrib.get("version"):
+        versioned_id = f"{base_id}{versions[-1].attrib['version']}"
+    year = None
+    if versions:
+        first_date = versions[0].find("raw:date", ns)
+        if first_date is not None and first_date.text:
+            ym = re.search(r'\b(19\d\d|20\d\d)\b', first_date.text)
+            if ym:
+                year = ym.group(1)
+
+    authors = [format_author_name(a) for a in _split_arxiv_raw_authors(text_of("authors") or "")]
+    authors = [a for a in authors if a]
+
+    return _build_arxiv_metadata(
+        arxiv_id, versioned_id, text_of("title"), authors, year, text_of("doi"),
+        text_of("journal-ref"), text_of("abstract") or "", None, "oai-pmh",
+    )
+
+
 def query_arxiv_full(arxiv_id: str) -> Optional[Dict[str, Any]]:
     """
-    Queries arXiv Atom API and extracts full metadata including all authors and published year.
-    Retries once on HTTP 429/503 (transient rate limiting during batch exports).
+    Fetches full arXiv metadata: the Atom API first, then OAI-PMH when the API refuses
+    or errors. Returns None only when both fail.
     """
-    url = f"http://export.arxiv.org/api/query?id_list={arxiv_id}"
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=10)
-        if resp.status_code in (429, 503):
-            if ARXIV_RETRY_DELAY_SECONDS > 0:
-                time.sleep(ARXIV_RETRY_DELAY_SECONDS)
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-        if resp.status_code == 200:
-            root = ET.fromstring(resp.content)
-            ns = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
-            entry = root.find("atom:entry", ns)
-            if entry is not None:
-                title_el = entry.find("atom:title", ns)
-                summary_el = entry.find("atom:summary", ns)
-                published_el = entry.find("atom:published", ns)
-                journal_ref_el = entry.find("arxiv:journal_ref", ns)
-                doi_el = entry.find("arxiv:doi", ns)
-
-                title = " ".join(title_el.text.split()) if title_el is not None else None
-                abstract = " ".join(summary_el.text.split()) if summary_el is not None else ""
-
-                authors = []
-                for a in entry.findall("atom:author", ns):
-                    name_el = a.find("atom:name", ns)
-                    if name_el is not None and name_el.text:
-                        authors.append(format_author_name(name_el.text))
-
-                year = None
-                if published_el is not None and published_el.text:
-                    ym = re.search(r'\b(19\d\d|20\d\d)\b', published_el.text)
-                    if ym:
-                        year = ym.group(1)
-
-                doi = doi_el.text.strip() if doi_el is not None and doi_el.text else None
-
-                # The Atom <id> is always versioned (http://arxiv.org/abs/2605.15156v2),
-                # while Scholar alert URLs are not, so the version is read from the
-                # response rather than from the input URL (see decision 0010).
-                versioned_id = arxiv_id
-                id_el = entry.find("atom:id", ns)
-                if id_el is not None and id_el.text:
-                    id_m = re.search(r'abs/(.+?)\s*$', id_el.text.strip())
-                    if id_m:
-                        versioned_id = id_m.group(1)
-
-                # journal_ref is arXiv's free-text "where this was published" field. Its
-                # presence means the preprint was published, so it is kept as a signal but
-                # Crossref is preferred for structured fields when a DOI is available.
-                journal_ref = (
-                    journal_ref_el.text.strip()
-                    if journal_ref_el is not None and journal_ref_el.text
-                    else None
-                )
-
-                preprint = build_preprint_journal(
-                    f"https://arxiv.org/abs/{versioned_id}", arxiv_id=versioned_id
-                )
-                if journal_ref:
-                    journal = journal_ref
-                    ref_type = None
-                elif preprint:
-                    journal = preprint["journal"]
-                    ref_type = preprint["ref_type"]
-                else:
-                    journal = f"arXiv preprint arXiv:{versioned_id}"
-                    ref_type = None
-
-                pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
-                for link in entry.findall("atom:link", ns):
-                    if link.attrib.get("title") == "pdf" or link.attrib.get("type") == "application/pdf":
-                        pdf_url = link.attrib.get("href")
-                        break
-                if pdf_url.startswith("http://"):
-                    pdf_url = "https://" + pdf_url[7:]
-
-                return {
-                    "title": title,
-                    "authors": authors,
-                    "journal": journal,
-                    "year": year,
-                    "doi": doi,
-                    "url": f"https://arxiv.org/abs/{versioned_id}",
-                    "pdf_url": pdf_url,
-                    "abstract": abstract,
-                    "ref_type": ref_type,
-                    "arxiv_id": versioned_id,
-                    "journal_ref": journal_ref,
-                    "source": "arxiv"
-                }
-    except Exception as e:
-        print(f"[-] arXiv query error: {e}")
+    for query in (_query_arxiv_atom, _query_arxiv_oai):
+        try:
+            result = query(arxiv_id)
+            if result:
+                return result
+        except Exception as e:
+            print(f"[-] arXiv query error ({query.__name__}): {e}")
     return None
 
 def query_html_citation_tags(url: str, timeout: int = 8) -> Dict[str, Any]:
@@ -731,6 +849,9 @@ def resolve_paper_metadata(url: str, title: str, report_path: Optional[str] = No
     # 1. Check arXiv
     arxiv_id = academic_api.extract_arxiv_id(url)
     if arxiv_id:
+        # Kept even if both arXiv endpoints fail, so finalize_reference_fields can still
+        # write 'arXiv preprint arXiv:<id>' instead of a bare 'arXiv preprint' (0025).
+        metadata["arxiv_id"] = arxiv_id
         arxiv_data = query_arxiv_full(arxiv_id)
         if arxiv_data:
             _merge_authoritative(metadata, arxiv_data)
@@ -791,19 +912,70 @@ def resolve_paper_metadata(url: str, title: str, report_path: Optional[str] = No
 
     return finalize_reference_fields(metadata, url)
 
+def normalize_openreview_venue(venue: Optional[str]) -> Dict[str, Any]:
+    """
+    Maps an OpenReview venue label onto the name and reference type Google Scholar uses
+    for that venue, driven by `openreview_venues` in url/reference_rules.json (decision 0025).
+
+    Returns {"journal": str | None, "ref_type": str | None}; a None ref_type means
+    "leave the type as it is". Examples:
+      'NeurIPS 2026 poster'        -> Advances in Neural Information Processing Systems, Journal Article
+      'ICLR 2026 Oral'             -> International Conference on Learning Representations, Conference Proceedings
+      'Submitted to ICLR 2026'     -> no venue, Unpublished Work (never accepted)
+      'NeurIPS 2025 Workshop on X' -> kept as written (a workshop is not the main proceedings)
+      'CoRL 2025 Poster'           -> 'CoRL 2025', Conference Proceedings
+    """
+    rules = (load_reference_rules().get("openreview_venues") or {})
+    text = " ".join((venue or "").split())
+    if not text:
+        return {"journal": None, "ref_type": None}
+
+    def matches(patterns: List[str]) -> bool:
+        return any(re.search(p, text, re.IGNORECASE) for p in patterns or [])
+
+    # 1. Never accepted (submitted, withdrawn, rejected): cite as unpublished, no venue,
+    #    so the paper is not presented as part of the conference's proceedings.
+    if matches(rules.get("unpublished_patterns")):
+        return {"journal": None, "ref_type": rules.get("unpublished_type") or "Unpublished Work"}
+
+    default_type = rules.get("default_type") or "Conference Proceedings"
+
+    # 2. Workshops and similar: keep the venue as written.
+    if matches(rules.get("passthrough_patterns")):
+        return {"journal": text, "ref_type": default_type}
+
+    # 3. Known venues: Scholar's full name and type.
+    for rule in rules.get("venues") or []:
+        if re.search(rule.get("match", "(?!)"), text, re.IGNORECASE):
+            return {"journal": rule["name"], "ref_type": rule.get("ref_type") or default_type}
+
+    # 4. Unknown venue: drop presentation-format words ('poster', 'oral', ...) only.
+    cleaned = text
+    for word in rules.get("status_words") or []:
+        cleaned = re.sub(word, "", cleaned, flags=re.IGNORECASE)
+    cleaned = " ".join(cleaned.split()).strip(" -,;:")
+    return {"journal": cleaned or text, "ref_type": default_type}
+
+
 def finalize_reference_fields(metadata: Dict[str, Any], url: str) -> Dict[str, Any]:
     """
     Applies the reference rules that must hold however the metadata was resolved:
-    a non-arXiv preprint journal string, the host override for venues the APIs get
-    wrong, and validation of %0 against EndNote's vocabulary.
+    the preprint journal string (arXiv or another preprint host), the host override for
+    venues the APIs get wrong, OpenReview venue names, and validation of %0 against the
+    importer's vocabulary.
     """
     rules = load_reference_rules()
     source_url = metadata.get("url") or url
 
-    # A preprint host other than arXiv: give it the same "{venue} preprint {id}" journal
-    # string, unless a real journal name was resolved from Crossref.
-    if not metadata.get("journal") and metadata.get("source") != "arxiv":
-        preprint = build_preprint_journal(source_url, doi=metadata.get("doi"))
+    # A preprint with no journal yet: give it the "{venue} preprint {id}" journal string.
+    # For arXiv this also covers the case where both arXiv endpoints failed: the ID taken
+    # from the input URL still fills the string (0025), instead of a bare 'arXiv preprint'.
+    if not metadata.get("journal"):
+        arxiv_id = metadata.get("arxiv_id")
+        if arxiv_id:
+            preprint = build_preprint_journal(f"https://arxiv.org/abs/{arxiv_id}", arxiv_id=arxiv_id)
+        else:
+            preprint = build_preprint_journal(source_url, doi=metadata.get("doi"))
         if preprint:
             metadata["journal"] = preprint["journal"]
             if preprint.get("ref_type"):
@@ -814,6 +986,17 @@ def finalize_reference_fields(metadata: Dict[str, Any], url: str) -> Dict[str, A
     override = lookup_host_entry(rules.get("host_overrides") or {}, source_url)
     if override and override.get("ref_type") and metadata.get("source") != "crossref":
         metadata["ref_type"] = override["ref_type"]
+
+    # OpenReview venue labels ('NeurIPS 2026 poster') become the names and types Google
+    # Scholar uses. Applied whether the venue came from the OpenReview API or the report.
+    is_openreview = (metadata.get("source") == "openreview"
+                     or normalize_host(source_url).endswith("openreview.net")
+                     or normalize_host(url).endswith("openreview.net"))
+    if is_openreview and metadata.get("source") != "crossref":
+        venue = normalize_openreview_venue(metadata.get("journal"))
+        if venue["ref_type"]:
+            metadata["journal"] = venue["journal"]
+            metadata["ref_type"] = venue["ref_type"]
 
     metadata["ref_type"] = validate_ref_type(
         metadata.get("ref_type"), context=normalize_host(source_url) or source_url

@@ -31,6 +31,7 @@ from backend.services import (
     scan_for_downloaded_pdfs
 )
 from backend.framework_manager import FrameworkManager
+from backend import endnote_import
 import agent
 import model_settings
 import openreview_client
@@ -499,14 +500,33 @@ def export_preflight(req: ExportPreflightRequest, session: Session = Depends(get
         "papers": items
     }
 
+def _unique_base_name(base_name: str, used: set) -> str:
+    """
+    Returns base_name, or base_name_2, _3 ... if another paper in the same batch already
+    took it, so two papers with the same author, year and short title cannot overwrite
+    each other's .enw and PDF.
+    """
+    candidate, n = base_name, 2
+    while candidate.lower() in used:
+        candidate = f"{base_name}_{n}"
+        n += 1
+    used.add(candidate.lower())
+    return candidate
+
+
 @app.post("/api/reports/endnote-export")
 def endnote_export(req: EndNoteExportRequest, session: Session = Depends(get_session)):
     """
-    Direct One-Click EndNote Export:
-    1. Downloads PDFs into a dedicated timestamped folder: ~/Downloads/EndNote_Imports/Batch_YYYYMMDD_HHMMSS/
-    2. Writes individual .enw files with %> PDF attachments
-    3. Writes consolidated citations_all.enw with %> PDF attachments
-    4. Automatically launches EndNote 21 to import citations_all.enw
+    One-click EndNote export through the EndNote repo's importer (decision 0025):
+    1. Stages one .enw and one PDF per paper in ~/Downloads/EndNote_Imports/<Single|Batch>_<time>/.
+       No combined citations_all.enw: the importer reads every .enw in the folder as one record.
+    2. Runs `endnote_utils import run` with the exact .enw -> PDF pairs. It skips titles already
+       in the library, backs the library up, imports the rest as EndNote XML, attaches a copy of
+       each PDF and sets the Label.
+    3. Moves the verified .enw and PDF files to the Trash; duplicates, failures and
+       export_summary.txt stay in the folder.
+    If the importer fails, the folder is left as it is and the error is returned
+    (status "import_failed"); there is no fallback to opening the .enw in EndNote.
     """
     if not req.paper_ids:
         raise HTTPException(status_code=400, detail="No papers selected for export")
@@ -535,7 +555,6 @@ def endnote_export(req: EndNoteExportRequest, session: Session = Depends(get_ses
     export_dir = Path.home() / "Downloads" / "EndNote_Imports" / batch_dir_name
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    all_metadata = []
     summary_lines = [
         "Scholar Summary - EndNote 1-Click Export",
         f"Exported At: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
@@ -547,21 +566,22 @@ def endnote_export(req: EndNoteExportRequest, session: Session = Depends(get_ses
 
     with_pdf_count = 0
     citation_only_count = 0
+    used_names: set = set()
+    # {".enw name": "PDF name" | None}: the exact pairs handed to the importer.
+    assign: Dict[str, Optional[str]] = {}
 
     for p, pdf_url in filtered_papers:
         meta = resolve_paper_metadata(p.url, p.title, p.report_path)
-        base_name = get_academic_filename_base(meta)
+        base_name = _unique_base_name(get_academic_filename_base(meta), used_names)
 
-        pdf_local_path = None
+        pdf_name = None
         if pdf_url:
             pdf_bytes = download_pdf_bytes(pdf_url)
             if pdf_bytes:
-                pdf_target_file = export_dir / f"{base_name}.pdf"
-                pdf_target_file.write_bytes(pdf_bytes)
-                pdf_local_path = str(pdf_target_file.resolve())
-                meta["pdf_local_path"] = pdf_local_path
+                pdf_name = f"{base_name}.pdf"
+                (export_dir / pdf_name).write_bytes(pdf_bytes)
                 with_pdf_count += 1
-                summary_lines.append(f"[OK + PDF] {p.title} -> {base_name}.pdf")
+                summary_lines.append(f"[PDF] {p.title} -> {pdf_name}")
             else:
                 citation_only_count += 1
                 summary_lines.append(f"[CITATION ONLY] PDF download failed: {p.title}")
@@ -569,50 +589,65 @@ def endnote_export(req: EndNoteExportRequest, session: Session = Depends(get_ses
             citation_only_count += 1
             summary_lines.append(f"[CITATION ONLY] Paywalled/HTML only: {p.title}")
 
-        # Individual .enw
-        individual_enw = generate_enw_content(meta, pdf_local_path=pdf_local_path)
-        (export_dir / f"{base_name}.enw").write_text(individual_enw, encoding="utf-8")
-        all_metadata.append(meta)
+        # No %> line: the importer attaches the PDF itself from the pair in `assign`.
+        enw_name = f"{base_name}.enw"
+        (export_dir / enw_name).write_text(generate_enw_content(meta), encoding="utf-8")
+        assign[enw_name] = pdf_name
 
-    # Master combined .enw file
-    combined_enw = generate_combined_enw(all_metadata)
-    enw_file = export_dir / "citations_all.enw"
-    enw_file.write_text(combined_enw, encoding="utf-8")
+    summary_lines += ["", "=" * 60,
+                      f"Staged: {with_pdf_count} with PDF, {citation_only_count} citation-only.", ""]
 
-    summary_lines.append("")
-    summary_lines.append("=" * 60)
-    summary_lines.append(f"Summary: {with_pdf_count} with PDFs attached, {citation_only_count} citation-only.")
-    (export_dir / "export_summary.txt").write_text("\n".join(summary_lines), encoding="utf-8")
-
-    # Launch EndNote to import the consolidated .enw
-    endnote_opened = False
-    try:
-        # Check standard installation locations for EndNote 21 or Launch EndNote
-        candidate_apps = [
-            "/Applications/EndNote 21/EndNote 21.app",
-            "/Applications/Launch EndNote.app"
-        ]
-        chosen_app = next((app for app in candidate_apps if os.path.exists(app)), None)
-
-        if chosen_app:
-            subprocess.Popen(["open", "-a", chosen_app, str(enw_file.resolve())])
-            endnote_opened = True
-        else:
-            # Fall back to default macOS handler for .enw
-            subprocess.Popen(["open", str(enw_file.resolve())])
-            endnote_opened = True
-    except Exception as e:
-        print(f"[-] Could not auto-launch EndNote: {e}")
-
-    return {
-        "status": "success",
+    response: Dict[str, Any] = {
         "batch_dir": str(export_dir.resolve()),
-        "enw_path": str(enw_file.resolve()),
-        "total_exported": len(all_metadata),
+        "total_exported": len(assign),
         "with_pdf_count": with_pdf_count,
         "citation_only_count": citation_only_count,
-        "endnote_opened": endnote_opened
+        "imported": 0,
+        "duplicates": 0,
+        "failed": 0,
+        "rows": [],
+        "error": None,
     }
+
+    # Import through the EndNote repo's importer.
+    try:
+        rows = endnote_import.import_batch(export_dir, assign)
+    except endnote_import.EndNoteImportError as e:
+        summary_lines.append(f"IMPORT FAILED: {e}")
+        summary_lines.append("Nothing was trashed; the files above are still in this folder.")
+        (export_dir / "export_summary.txt").write_text("\n".join(summary_lines), encoding="utf-8")
+        response.update(status="import_failed", error=str(e))
+        return response
+
+    counts = endnote_import.count_statuses(rows)
+    summary_lines.append("EndNote import:")
+    for row in rows:
+        record = f" #{row['record']}" if row.get("record") else ""
+        label = f" [{row['label']}]" if row.get("label") else ""
+        detail = f" ({row['detail']})" if row.get("detail") else ""
+        summary_lines.append(f"  [{row.get('status', '?').upper()}]{record}{label} {row.get('title', '')}{detail}")
+    summary_lines.append(
+        f"Summary: {counts['imported']} imported, {counts['duplicate']} already in the library, "
+        f"{counts['failed']} failed."
+    )
+
+    # Trash the files of verified imports; a trash failure does not undo the import.
+    try:
+        trashed = endnote_import.trash_imported(rows)
+        summary_lines.append(f"Moved {len(trashed)} imported files to the Trash.")
+    except endnote_import.EndNoteImportError as e:
+        summary_lines.append(f"Could not move imported files to the Trash: {e}")
+
+    (export_dir / "export_summary.txt").write_text("\n".join(summary_lines), encoding="utf-8")
+
+    response.update(
+        status="success",
+        imported=counts["imported"],
+        duplicates=counts["duplicate"],
+        failed=counts["failed"],
+        rows=[{k: r.get(k) for k in ("title", "status", "record", "label", "detail")} for r in rows],
+    )
+    return response
 
 @app.post("/api/reports/reveal-in-finder")
 def reveal_in_finder(req: RevealInFinderRequest):

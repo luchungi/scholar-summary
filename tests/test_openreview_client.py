@@ -453,15 +453,23 @@ def test_bulk_export_includes_the_pdf(api, login_file, session):
 
 
 def test_one_click_endnote_export_saves_and_attaches_the_pdf(api, login_file, session, tmp_path, monkeypatch):
+    """The OpenReview PDF is staged and handed to the EndNote repo's importer (0025)."""
     monkeypatch.setattr(backend_main.Path, "home", lambda: tmp_path)
-    opened = []
-    monkeypatch.setattr(backend_main.subprocess, "Popen", lambda command: opened.append(command))
+    calls = []
+
+    def fake_import(batch_dir, assign):
+        calls.append(assign)
+        return [{"title": "A Title From OpenReview", "status": "imported", "record": 7,
+                 "label": "doe2026title", "verified": True, "detail": ""}]
+
+    monkeypatch.setattr(backend_main.endnote_import, "import_batch", fake_import)
+    monkeypatch.setattr(backend_main.endnote_import, "trash_imported", lambda rows: [])
     result = backend_main.endnote_export(backend_main.EndNoteExportRequest(paper_ids=[1]), session)
+    assert result["status"] == "success" and result["imported"] == 1
     assert result["with_pdf_count"] == 1 and result["citation_only_count"] == 0
     saved = list(Path(result["batch_dir"]).glob("*.pdf"))
     assert len(saved) == 1 and saved[0].read_bytes().startswith(b"%PDF-")
-    assert str(saved[0].resolve()) in Path(result["enw_path"]).read_text()
-    assert len(opened) == 1
+    assert calls == [{saved[0].with_suffix(".enw").name: saved[0].name}]
 
 
 def test_each_export_may_retry_a_failed_login_once(api, login_file, session):
