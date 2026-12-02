@@ -1,6 +1,6 @@
 # 0009: EndNote reference type resolution from metadata, not venue
 
-- Status: Accepted
+- Status: Accepted; decision 5's Conference Paper mapping and the endnote_types snapshot superseded by 0025
 - Date: 2026-10-24
 - Context: arXiv preprints imported into EndNote 21 as "Book". Root cause found by dumping
   EndNote's own type list from `/Applications/EndNote 21/Filters/EndNote Import.enf` and the

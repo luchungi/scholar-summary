@@ -4,6 +4,8 @@
   full text. Gated on the abstract, then recorded as failed or skipped; never reviewed (0018).
 - **ADS identifier (bibcode)**: the 19-character record ID in a NASA ADS URL, e.g.
   2026arXiv261041855S. For arXiv records it embeds the arXiv ID. Not a DOI.
+- **arXiv OAI-PMH (arXivRaw)**: arXiv's metadata harvesting endpoint, the fallback when the Atom
+  API refuses (403 since 2026-12-02). Lists every version. Not the Atom API (0025).
 - **Backend**: the FastAPI process on port 8000. Not the LLM server (LM Studio, or oMLX on
   8001) — "stop server" and "shut down backend" are different operations on different
   processes.
@@ -23,6 +25,8 @@
   Only full is reviewed. Not the same as source (pdf or html): a long HTML page is full.
 - **Creator guidance**: sampling values shipped with the model (hub model.yaml, else
   generation_config.json). Not LM Studio's own UI defaults, and not the user's override.
+- **Duplicate check (EndNote importer)**: EndNote's exact title `find`, then a title comparison
+  without punctuation. Not a DOI or arXiv-ID match; the exact find misses ’ vs ' (T-056).
 - **Dynamic ceiling (oMLX)**: the live memory limit oMLX enforces on itself, from free and
   inactive RAM, part of other apps' memory, and the tier's reserve; it aborts at 95%
   (balanced) or 98% (aggressive). Not iogpu.wired_limit_mb, which caps only GPU-locked memory.
@@ -40,14 +44,16 @@
   open. Benchmarks must match this; runs from a Claude/VS Code session don't.
 - **OpenReview challenge**: the HTTP 403 ChallengeRequiredError OpenReview gives logged-out
   requests on its site and API; a logged-in request passes (0023). Not a 403 for a private paper.
+- **OpenReview venue label**: OpenReview's own venue string, e.g. "NeurIPS 2026 poster". Not the
+  venue name a citation uses; `openreview_venues` maps it (0025).
 - **Output reserve**: the output tokens the token budget counts per review (15k with thinking
   on, 2k off), added to the prompt estimate. Bookkeeping only; it does not limit generation.
 - **Prompt cache (oMLX)**: oMLX's store of computed keys and values (KV cache) for prompt
   prefixes, in memory and on SSD, reused by a later request with the same start. Not the
   generated text. Skipped per request with X-oMLX-Cache-Store: off (0021).
-- **Reference type vocabulary**: the closed set of `%0` values EndNote 21's import filter
-  recognises, snapshotted in url/reference_rules.json. Not a free-text label — an unrecognised
-  value is silently defaulted by EndNote, not rejected.
+- **Reference type vocabulary**: the 17 `%0` names the ../EndNote importer maps to an EndNote
+  XML code, listed in url/reference_rules.json (0025). Not a free-text label — any other name is
+  imported as Generic without warning.
 - **Search decision**: the short thinking-off call that may request web searches before a
   review. It sees the paper but not the profile. Not the review call, which has no tools (0022).
 - **Short calls**: title extraction, relevance filter, ratings repair, search decision. Always

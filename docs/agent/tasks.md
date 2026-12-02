@@ -3,8 +3,6 @@
 ## In progress
 
 ## Next
-- [ ] T-015 Manual check in EndNote 21: import one batch and confirm %> alone still binds the
-      PDF, the reference type reads Journal Article, and Research Notes is empty (see 0010)
 - [ ] T-017 Reconcile stale "running" run rows on startup, for the crash and ctrl-C paths
       T-016 does not cover (rejected as 0011's primary mechanism, see its alternatives)
 - [ ] T-025 Compare gemma-4-31B 4-bit vs 8-bit review quality on 3–4 already-reviewed papers
@@ -30,13 +28,25 @@
       and weak domains; decide whether to keep, filter or remove search (see 0022)
 - [ ] T-049 Confirm four reviews truly overlap on oMLX 0.8.2 with shorter papers; the 0022 trial
       reached three because of the token budget (see 0021, 0022, T-044)
-- [ ] T-052 Retry OpenReview papers 49, 68, 72, 204, 330, 334, 446 from the Failed tab, then
-      import one through the one-click EndNote export, which was only tested with stubs (user; see 0023)
+- [ ] T-052 Retry OpenReview papers 49, 68, 72, 204, 330, 334, 446 from the Failed tab (user; see 0023)
 - [ ] T-054 Delete the 3 "Unknown Author" records (Rubato #451, DSR-TSF #453, IMTS-Tokenizer #456)
       in EndNote 21 and import `~/Downloads/EndNote_Imports/Batch_Fix_20261130_201650/citations_all.enw`
       to replace them along with Nuwa (#480) and Training Agent (#482) (user; see 0024)
+- [ ] T-056 Duplicate check in ../EndNote importer.find_title misses titles that differ only in
+      punctuation (’ vs ', – vs -): EndNote's find is exact; search the longest plain
+      alphanumeric run, then compare normalised (../EndNote T-008; see 0025)
+- [ ] T-057 Delete duplicate #2301 in EndNote 21, keeping #2302, unless #2301 holds a rating or
+      notes (user; see 0025)
+- [ ] T-058 Change the 177 "Conference Paper" records to Conference Proceedings in EndNote 21
+      (Reference > Change Reference Type); BibTeX Export writes them as @misc (user; see 0025)
+- [ ] T-059 academic_api.py still calls export.arxiv.org/api for retrieval and title search, which
+      answers 403 since 2026-12-02; check retrieval and reuse the OAI-PMH fallback (see 0025)
 
 ## Done (most recent first)
+- [x] T-055 One-click EndNote export through the ../EndNote importer (duplicate check, backup,
+      Label), arXiv %J without version, OAI-PMH fallback, Conference Proceedings, OpenReview
+      venue names; 393 tests; 3-paper live import checked (2026-12-02, commit 6a94c4e, see 0025)
+- [x] T-015 Obsolete: the export no longer uses %> (2026-12-02, see 0025)
 - [x] T-053 EndNote author resolution: OpenReview metadata tier, multi-layout report parser,
       HTML author deduplication & DOI-to-Crossref chaining, empty `%A` omission, arXiv 429 retry,
       preflight de-dup, and staged 5-paper fix batch; 360 tests, 273-report audit clean

@@ -1,6 +1,6 @@
 # 0010: .enw tag set and the arXiv journal string
 
-- Status: Accepted
+- Status: Accepted; decision 1 (version in %J) superseded by 0025
 - Date: 2026-10-24
 - Context: Three field-level problems in the .enw output. (a) `%J` carried only "arXiv preprint"
   with no identifier. (b) The abstract (`%X`) is never read in EndNote and bloats the file.
