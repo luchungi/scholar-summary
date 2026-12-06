@@ -21,6 +21,27 @@ import re
 import openreview_client
 import web_search
 
+def _extract_section_score(sec: str, first_line: str) -> Optional[float]:
+    """Extracts a 0..5 rating/score from a Quality or Relevance markdown section."""
+    patterns = (
+        # Score directly in the section heading, e.g. "## 3. Relevance: 3.0 / 5"
+        (first_line, r'(?:(?:quality|relevance)\s+)?(?:rating|score)?\*?\*?\s*:?\s*\*?\*?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*5'),
+        # Explicit labeled rating/score in the section body, e.g. "**Score: 3.0 / 5**", "**Score:** 3.0 / 5"
+        (sec, r'(?:quality\s+|relevance\s+)?(?:rating|score)\s*(?:\*\*:\*\*|:\*\*|\*\*:|:)\s*\*?\*?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*5'),
+        # Uncolonized labeled rating/score, e.g. "**Relevance Score** 3.0 / 5"
+        (sec, r'(?:quality\s+|relevance\s+)?(?:rating|score)\*?\*?\s+\*?\*?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*5'),
+    )
+    for text, pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            try:
+                val = float(match.group(1))
+                if 0.0 <= val <= 5.0:
+                    return val
+            except ValueError:
+                pass
+    return None
+
 def extract_ratings(content: str):
     quality_rating = None
     relevance_rating = None
@@ -48,46 +69,32 @@ def extract_ratings(content: str):
     for sec in sections:
         lines = sec.splitlines()
         first_line = lines[0] if lines else ''
-        if quality_rating is None and re.search(r'quality\s+rating', first_line, re.IGNORECASE):
-            match_in_header = re.search(r'(?:rating:?\s*)?\*?\*?\s*([0-9.]+)\s*/\s*5', first_line, re.IGNORECASE)
-            if match_in_header:
-                quality_rating = float(match_in_header.group(1))
-            else:
-                match_in_body = re.search(r'\*\*Rating:\s*([0-9.]+)\s*/\s*5', sec, re.IGNORECASE)
-                if not match_in_body:
-                    match_in_body = re.search(r'rating:\s*([0-9.]+)\s*/\s*5', sec, re.IGNORECASE)
-                if match_in_body:
-                    quality_rating = float(match_in_body.group(1))
+        if quality_rating is None and re.search(r'quality\s+(?:rating|score)', first_line, re.IGNORECASE):
+            quality_rating = _extract_section_score(sec, first_line)
 
-        elif relevance_rating is None and re.search(r'relevance\s+(?:to\s+)?user\s+interests|relevance\s+rating', first_line, re.IGNORECASE):
-            match_in_header = re.search(r'(?:rating:?\s*)?\*?\*?\s*([0-9.]+)\s*/\s*5', first_line, re.IGNORECASE)
-            if match_in_header:
-                relevance_rating = float(match_in_header.group(1))
-            else:
-                match_in_body = re.search(r'\*\*Relevance Rating:\s*([0-9.]+)\s*/\s*5', sec, re.IGNORECASE)
-                if not match_in_body:
-                    match_in_body = re.search(r'\*\*Rating:\s*([0-9.]+)\s*/\s*5', sec, re.IGNORECASE)
-                if not match_in_body:
-                    match_in_body = re.search(r'relevance rating:\s*([0-9.]+)\s*/\s*5', sec, re.IGNORECASE)
-                if not match_in_body:
-                    match_in_body = re.search(r'rating:\s*([0-9.]+)\s*/\s*5', sec, re.IGNORECASE)
-                if match_in_body:
-                    relevance_rating = float(match_in_body.group(1))
+        elif relevance_rating is None and re.search(r'relevance\s+(?:to\s+)?user\s+interests|relevance\s+(?:rating|score)', first_line, re.IGNORECASE):
+            relevance_rating = _extract_section_score(sec, first_line)
 
     # Global fallback if not found in sections
     if quality_rating is None:
-        match = re.search(r'\*?\*?rating\*?\*?:?\*?\*?\s*([0-9.]+)\s*/\s*5', content, re.IGNORECASE)
+        match = re.search(r'\*?\*?(?:rating|score)\*?\*?:?\*?\*?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*5', content, re.IGNORECASE)
         if match:
-            quality_rating = float(match.group(1))
+            val = float(match.group(1))
+            if 0.0 <= val <= 5.0:
+                quality_rating = val
 
     if relevance_rating is None:
-        match = re.search(r'relevance\*?\*?:?\*?\*?\s*([0-9.]+)\s*/\s*5', content, re.IGNORECASE)
+        match = re.search(r'relevance(?:\s+(?:rating|score))?\*?\*?:?\*?\*?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*5', content, re.IGNORECASE)
         if match:
-            relevance_rating = float(match.group(1))
+            val = float(match.group(1))
+            if 0.0 <= val <= 5.0:
+                relevance_rating = val
         else:
-            all_ratings = re.findall(r'\*?\*?rating\*?\*?:?\*?\*?\s*([0-9.]+)\s*/\s*5', content, re.IGNORECASE)
+            all_ratings = re.findall(r'\*?\*?(?:rating|score)\*?\*?:?\*?\*?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*5', content, re.IGNORECASE)
             if len(all_ratings) >= 2:
-                relevance_rating = float(all_ratings[1])
+                val = float(all_ratings[1])
+                if 0.0 <= val <= 5.0:
+                    relevance_rating = val
 
     return quality_rating, relevance_rating
 
@@ -113,30 +120,95 @@ class _ThreadLogRouter(io.TextIOBase):
     Routes writes to per-thread queues. Threads that haven't registered a queue
     fall through to the original stream, so concurrent runs can never
     cross-contaminate each other's log streams.
+
+    Buffers partial writes per thread until a newline (or flush/unregister) so
+    concurrent workers calling `print(...)` never interleave mid-line.
+
+    Proxies TTY and stream metadata methods (isatty, fileno, encoding, etc.) to
+    the fallback stream so terminal frameworks like Textual continue to detect
+    and drive the underlying TTY cleanly after importing backend.services.
     """
     def __init__(self, fallback):
         self.fallback = fallback
         self.routes: Dict[int, queue.Queue] = {}
+        self._buffers: Dict[int, str] = {}
     def register(self, q: queue.Queue):
-        self.routes[threading.get_ident()] = q
+        tid = threading.get_ident()
+        self.routes[tid] = q
+        self._buffers.setdefault(tid, "")
     def unregister(self):
-        self.routes.pop(threading.get_ident(), None)
+        tid = threading.get_ident()
+        q = self.routes.pop(tid, None)
+        buf = self._buffers.pop(tid, "")
+        if q is not None and buf:
+            q.put(buf)
+    def route(self, s: str) -> bool:
+        """Routes `s` to the current thread's queue if registered; returns True if handled."""
+        tid = threading.get_ident()
+        q = self.routes.get(tid)
+        if q is None:
+            return False
+        if not s:
+            return True
+        buf = self._buffers.get(tid, "") + s
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            q.put(line + "\n")
+        self._buffers[tid] = buf
+        return True
+    def flush_thread(self) -> bool:
+        """Flushes any buffered partial line for the current thread if registered."""
+        tid = threading.get_ident()
+        q = self.routes.get(tid)
+        if q is None:
+            return False
+        buf = self._buffers.get(tid, "")
+        if buf:
+            self._buffers[tid] = ""
+            q.put(buf)
+        return True
     def write(self, s):
-        q = self.routes.get(threading.get_ident())
-        if q is not None:
-            if s:
-                q.put(s)
+        if self.route(s):
             return len(s)
         return self.fallback.write(s)
     def flush(self):
-        if threading.get_ident() not in self.routes:
+        if not self.flush_thread():
             self.fallback.flush()
+    def isatty(self):
+        return self.fallback.isatty()
+    def fileno(self):
+        return self.fallback.fileno()
+    @property
+    def encoding(self):
+        return getattr(self.fallback, "encoding", "utf-8")
+    @property
+    def errors(self):
+        return getattr(self.fallback, "errors", "replace")
+    def __getattr__(self, name):
+        return getattr(self.fallback, name)
 
 # Install the routers once at import time
 _stdout_router = _ThreadLogRouter(sys.stdout)
 _stderr_router = _ThreadLogRouter(sys.stderr)
 sys.stdout = _stdout_router
 sys.stderr = _stderr_router
+
+def route_thread_output(text: str, stderr: bool = False) -> bool:
+    """
+    Routes `text` to the current thread's registered LogCapture queue, if any.
+    Returns True if the current thread is captured (and `text` was queued).
+
+    Used by hosts that temporarily redirect `sys.stdout` / `sys.stderr` (such
+    as Textual's `_PrintCapture` inside `App.run()`), which otherwise bypass
+    the module-level `_stdout_router` / `_stderr_router`.
+    """
+    router = _stderr_router if stderr else _stdout_router
+    return router.route(text)
+
+def flush_thread_output(stderr: bool = False) -> bool:
+    """Flushes any buffered partial line for a LogCapture-registered thread."""
+    router = _stderr_router if stderr else _stdout_router
+    return router.flush_thread()
 
 class LogCapture:
     """
@@ -186,6 +258,29 @@ def mark_active_run_interrupted() -> Optional[int]:
             session.commit()
     _clear_active_run(run_id)
     return run_id
+
+def reconcile_stale_runs() -> int:
+    """
+    Marks any Run rows still stuck at status="running" from a prior crash or
+    hard Ctrl-C as "failed" (T-017). Skips any run actively tracked in memory
+    by this process. Returns the number of rows reconciled.
+    """
+    with _run_state_lock:
+        active_id = _active_run_id
+
+    reconciled = 0
+    with _db_write_lock:
+        with Session(engine) as session:
+            stale_runs = session.exec(select(Run).where(Run.status == "running")).all()
+            for db_run in stale_runs:
+                if active_id is not None and db_run.id == active_id:
+                    continue
+                db_run.status = "failed"
+                session.add(db_run)
+                reconciled += 1
+            if reconciled:
+                session.commit()
+    return reconciled
 
 def _set_active_run(run_id: int):
     global _active_run_id
@@ -642,8 +737,11 @@ def run_paper_processing_task(
                 # Blocked, abstract only, or nothing: recorded, never reviewed.
                 db_title = title
                 if not db_title or db_title in ("Manual URL Analysis", "Manual Input Paper", "Untitled"):
-                    db_title = ((retrieval or {}).get("title") or extract_web_page_title(url)
-                                or "Manual Input Paper")
+                    if url and url.startswith("file://"):
+                        db_title = Path(url[7:]).stem.replace("_", " ").replace("-", " ").title()
+                    else:
+                        db_title = ((retrieval or {}).get("title") or extract_web_page_title(url)
+                                    or "Manual Input Paper")
                 status, reason, gate_score = decide_unreviewable(retrieval, db_title, current_interests, force)
                 if status == "skipped":
                     print(f"[Triage: {short_label}] [*] Skipped on its abstract ({gate_score}/5): {reason}")
@@ -664,8 +762,11 @@ def run_paper_processing_task(
                     print(f"[Triage: {short_label}] [+] Extracted clean title: {title}")
                 else:
                     print(f"[Triage: {short_label}] [*] Fallback: extracting title from metadata...")
-                    extracted_title = extract_web_page_title(url)
-                    title = extracted_title if extracted_title else "Manual Input Paper"
+                    if url and url.startswith("file://"):
+                        title = Path(url[7:]).stem.replace("_", " ").replace("-", " ").title()
+                    else:
+                        extracted_title = extract_web_page_title(url)
+                        title = extracted_title if extracted_title else "Manual Input Paper"
 
             short_label = title[:35] + "..." if len(title) > 35 else title
             print(f"[Triage: {short_label}] [+] Retrieved {len(paper_text)} characters.")
@@ -778,9 +879,12 @@ def start_paper_run(papers_to_process: List[Dict[str, str]], emails_fetched: int
     active_logs[run_id] = q
     _set_active_run(run_id)
 
+    # Daemon thread ensures exiting the TUI after confirming mid-run interruption
+    # does not hang waiting for an in-flight LLM HTTP call to time out.
     t = threading.Thread(
         target=run_paper_processing_task,
-        args=(run_id, papers_to_process, q)
+        args=(run_id, papers_to_process, q),
+        daemon=True,
     )
     t.start()
 

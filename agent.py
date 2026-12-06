@@ -421,14 +421,30 @@ def _log_usage(response):
         + (f" (thinking={reasoning})" if reasoning else "")
     )
 
+def _has_complete_ratings_block(report):
+    """Returns True when `report` contains a <ratings> block with both numeric scores."""
+    block_match = re.search(r'<ratings>(.*?)</ratings>', report, re.DOTALL | re.IGNORECASE)
+    if not block_match:
+        return False
+    block = block_match.group(1)
+    has_q = bool(re.search(r'<quality_rating>\s*[0-9]+(?:\.[0-9]+)?\s*</quality_rating>', block, re.DOTALL | re.IGNORECASE))
+    has_r = bool(re.search(r'<relevance_rating>\s*[0-9]+(?:\.[0-9]+)?\s*</relevance_rating>', block, re.DOTALL | re.IGNORECASE))
+    return has_q and has_r
+
+
 def ensure_ratings_block(report):
     """
-    Some models (e.g. qwen3.8) drop the <ratings> block. If it is missing, ask for it in a
-    short thinking-off call and append it as section 6 (docs/agent/decisions/0003).
+    Some models (e.g. qwen3.8) drop the <ratings> block or omit one of the rating tags.
+    If it is missing or incomplete, ask for it in a short thinking-off call and append
+    (or replace) it as section 6 (docs/agent/decisions/0003).
     """
-    if not report or re.search(r'<ratings>.*?</ratings>', report, re.DOTALL | re.IGNORECASE):
+    if not report or _has_complete_ratings_block(report):
         return report
-    print("[*] Report is missing the <ratings> block; requesting it in a short follow-up call...")
+    existing_block = re.search(r'<ratings>.*?</ratings>', report, re.DOTALL | re.IGNORECASE)
+    if existing_block:
+        print("[*] Report has an incomplete <ratings> block (missing a score tag); requesting it in a short follow-up call...")
+    else:
+        print("[*] Report is missing the <ratings> block; requesting it in a short follow-up call...")
     try:
         response = get_client().chat.completions.create(
             model=config.get_active_model(),
@@ -449,6 +465,8 @@ def ensure_ratings_block(report):
             print("[-] Ratings follow-up call returned no <ratings> block.")
             return report
         print("[+] Ratings block recovered.")
+        if existing_block:
+            return report[:existing_block.start()] + match.group(0) + report[existing_block.end():]
         return report.rstrip() + "\n\n### 6. Ratings\n" + match.group(0) + "\n"
     except Exception as e:
         print(f"[-] Ratings follow-up call failed: {e}")

@@ -1,0 +1,151 @@
+/* Layout and styling for the Scholar Summary lightweight Textual TUI. */
+
+Screen {
+    layout: vertical;
+}
+
+#status-bar {
+    height: 1;
+    width: 100%;
+    background: $panel;
+    padding: 0 1;
+}
+
+#llm-status {
+    width: 1fr;
+    color: $text-muted;
+}
+
+#llm-status.online {
+    color: $success;
+    text-style: bold;
+}
+
+#llm-status.offline {
+    color: $warning;
+}
+
+#run-status {
+    width: auto;
+    padding-left: 2;
+    color: $text-muted;
+}
+
+#run-status.running {
+    color: $accent;
+    text-style: bold;
+}
+
+TabbedContent {
+    height: 1fr;
+}
+
+TabPane {
+    padding: 0 1;
+}
+
+.toolbar {
+    height: auto;
+    padding: 0 0 0 0;
+    align-vertical: middle;
+}
+
+.toolbar Button {
+    margin-right: 1;
+    min-width: 6;
+}
+
+.toolbar-info {
+    height: 1;
+    padding: 0 0 0 0;
+    margin-bottom: 1;
+    color: $text-muted;
+    width: 100%;
+}
+
+DataTable {
+    height: 1fr;
+    border: tall $primary-background;
+}
+
+.detail-box {
+    height: 4;
+    border: round $panel;
+    padding: 0 1;
+    margin-top: 1;
+    color: $text-muted;
+    overflow-y: auto;
+}
+
+/* Custom Review split pane */
+#custom-split {
+    height: 1fr;
+}
+
+#custom-left {
+    width: 42%;
+    padding-right: 1;
+}
+
+#custom-right {
+    width: 58%;
+}
+
+#pdf-tree {
+    height: 1fr;
+    border: tall $primary-background;
+}
+
+#custom-input {
+    height: 1fr;
+    border: tall $primary-background;
+}
+
+#custom-errors {
+    height: auto;
+    max-height: 5;
+    color: $error;
+    padding: 0 1;
+    display: none;
+}
+
+#custom-errors.visible {
+    display: block;
+}
+
+/* Run Logs tab */
+#run-log {
+    height: 1fr;
+    border: tall $primary-background;
+}
+
+/* Modal dialogs */
+ConfirmQuitModal, UnloadingModal {
+    align: center middle;
+}
+
+#modal-dialog {
+    width: 64;
+    height: auto;
+    border: thick $primary;
+    background: $surface;
+    padding: 1 2;
+}
+
+#modal-title {
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+#modal-body {
+    margin-bottom: 1;
+}
+
+#modal-buttons {
+    height: auto;
+    align-horizontal: right;
+}
+
+#modal-buttons Button {
+    margin-left: 1;
+}

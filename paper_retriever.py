@@ -474,6 +474,41 @@ def _retrieve_raw(url, timeout=15, title=None):
     """
     import academic_api
     import paper_store
+    from urllib.parse import unquote
+
+    # Direct local PDF path (e.g. from the TUI's Custom Review tab).
+    # Read in place without ever deleting or copying the user's file, so
+    # backend/pdf_service.py can also attach it later during EndNote export.
+    if url and url.startswith("file://"):
+        raw_path = url[7:]
+        local_path = Path(raw_path)
+        if not local_path.exists():
+            local_path = Path(unquote(raw_path))
+        if not local_path.is_file():
+            return {
+                "coverage": "failed",
+                "reason": f"Local file not found: {local_path}",
+            }
+        print(f"[+] Reading local PDF: {local_path}")
+        try:
+            text = extract_text_from_pdf(local_path.read_bytes())
+        except Exception as e:
+            print(f"[-] Could not read local PDF {local_path}: {e}")
+            return {
+                "coverage": "failed",
+                "reason": f"Could not read local PDF ({local_path.name}): {e}",
+            }
+        if not text.strip():
+            return {
+                "coverage": "failed",
+                "reason": f"Local PDF has no extractable text: {local_path.name}",
+            }
+        return {
+            "coverage": "full",
+            "text": text,
+            "source": "pdf",
+            "user_pdf": local_path.name,
+        }
 
     # A PDF the user downloaded for this paper comes first (decision 0020).
     user_pdf = paper_store.pdf_for(url)

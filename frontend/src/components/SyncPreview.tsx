@@ -4,6 +4,7 @@ import { Mail, Check, X, ClipboardList, RefreshCw } from 'lucide-react';
 interface LinkItem {
   title: string;
   url: string;
+  force?: string;
   previous_status?: 'success' | 'failed' | 'skipped';
   match_type?: 'url' | 'id' | 'title';
   matched_title?: string;
@@ -23,17 +24,24 @@ interface SyncPreviewProps {
 }
 
 export default function SyncPreview({ alerts, onClose, onStartSync }: SyncPreviewProps) {
-  // Map all links with their checked state
-  // Key represents: url_title to ensure uniqueness
-  const [selectedMap, setSelectedMap] = useState<Record<string, { title: string; url: string; checked: boolean }>>(() => {
-    const map: Record<string, { title: string; url: string; checked: boolean }> = {};
+  // Map all links with their checked state (all unticked by default, matching the TUI).
+  // Key represents: url::title to ensure uniqueness.
+  const [selectedMap, setSelectedMap] = useState<
+    Record<string, { title: string; url: string; previous_status?: 'success' | 'failed' | 'skipped'; checked: boolean }>
+  >(() => {
+    const map: Record<
+      string,
+      { title: string; url: string; previous_status?: 'success' | 'failed' | 'skipped'; checked: boolean }
+    > = {};
     alerts.forEach((alert) => {
       alert.links.forEach((link) => {
         const key = `${link.url}::${link.title}`;
-        // Pre-deselect papers already analyzed or previously skipped as low-relevance;
-        // previously failed papers stay ticked so they get retried.
-        const preDeselect = link.previous_status === 'success' || link.previous_status === 'skipped';
-        map[key] = { title: link.title, url: link.url, checked: !preDeselect };
+        map[key] = {
+          title: link.title,
+          url: link.url,
+          previous_status: link.previous_status,
+          checked: false,
+        };
       });
     });
     return map;
@@ -44,7 +52,7 @@ export default function SyncPreview({ alerts, onClose, onStartSync }: SyncPrevie
     const how = link.match_type === 'url' ? 'same link' : link.match_type === 'id' ? 'same paper ID' : 'similar title';
     if (link.previous_status === 'success') return { text: `Already analyzed (${how})`, cls: 'badge-done' };
     if (link.previous_status === 'skipped') return { text: `Previously skipped as low relevance (${how})`, cls: 'badge-skip' };
-    return { text: `Previously failed (${how}) — will retry`, cls: 'badge-fail' };
+    return { text: `Previously failed (${how})`, cls: 'badge-fail' };
   };
 
   const handleToggle = (key: string) => {
@@ -72,7 +80,13 @@ export default function SyncPreview({ alerts, onClose, onStartSync }: SyncPrevie
       alert('Please select at least one paper to process.');
       return;
     }
-    const papers = selectedItems.map((item) => ({ title: item.title, url: item.url }));
+    // Re-ticking a previously skipped paper explicitly bypasses the relevance gate;
+    // new and previously failed papers continue through the relevance gate as usual.
+    const papers = selectedItems.map((item) => ({
+      title: item.title,
+      url: item.url,
+      ...(item.previous_status === 'skipped' ? { force: 'true' } : {}),
+    }));
     onStartSync(papers, alerts.length);
   };
 

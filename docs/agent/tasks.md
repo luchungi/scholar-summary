@@ -3,8 +3,6 @@
 ## In progress
 
 ## Next
-- [ ] T-017 Reconcile stale "running" run rows on startup, for the crash and ctrl-C paths
-      T-016 does not cover (rejected as 0011's primary mechanism, see its alternatives)
 - [ ] T-025 Compare gemma-4-31B 4-bit vs 8-bit review quality on 3–4 already-reviewed papers
 - [ ] T-029 Restart the app, then retry from the Failed tab the papers that now give full
       text: the 5 ADS ones (ids 36, 102, 189, 192, 416; see 0016) and ids 12, 16, 20, 22, 29,
@@ -43,6 +41,16 @@
       answers 403 since 2026-12-02; check retrieval and reuse the OAI-PMH fallback (see 0025)
 
 ## Done (most recent first)
+- [x] T-061 Harden incomplete `<ratings>` repair in `agent.ensure_ratings_block` (require both
+      numeric score tags, replace partial block in-place) and add `Score:` section fallback in
+      `backend.services.extract_ratings`; backfilled Gated DeltaNet-2 (#504) to 3.5/3.0; 293-report
+      audit clean (2026-12-06, see 0026)
+- [x] T-060 Lightweight Textual TUI review runner (`uv run scholar-tui`: Sync Alerts all unticked,
+      Custom Review with non-destructive `file://` local PDFs, Failed & Skipped + Downloads scan,
+      external LLM auto-detect & exit unload, and Textual `_print`/`_flush` bridge to per-thread
+      line-buffered `LogCapture` live logs); 413 tests; live logs verified (2026-12-06, see 0026)
+- [x] T-017 Reconcile stale "running" run rows on startup via `backend.services.reconcile_stale_runs()`
+      (called by `tui/__main__.py`, tested in `tests/test_tui_backend.py`) (2026-12-06, see 0026)
 - [x] T-055 One-click EndNote export through the ../EndNote importer (duplicate check, backup,
       Label), arXiv %J without version, OAI-PMH fallback, Conference Proceedings, OpenReview
       venue names; 393 tests; 3-paper live import checked (2026-12-02, commit 6a94c4e, see 0025)
